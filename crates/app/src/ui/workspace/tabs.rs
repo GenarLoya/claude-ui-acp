@@ -116,7 +116,7 @@ impl Workspace {
         let session = self
             .services
             .claude
-            .open(self.adapter_path(), folder, start, cx);
+            .open(&self.launch(&owner), folder, start, cx);
         self.add_session(owner, session, window, cx);
     }
 
@@ -149,7 +149,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let login = self.services.claude.login_command(self.adapter_path());
+        let login = self.services.claude.login_command(&self.launch(&owner));
         let view = cx.new(|cx| ChatView::new(session.clone(), login.into(), window, cx));
         let subscriptions = [
             cx.subscribe_in(&session, window, |this, session, event, window, cx| {
@@ -251,7 +251,7 @@ impl Workspace {
                 role: self.role(&chat.owner),
             };
             let (claude, session) = (self.services.claude.clone(), chat.session.clone());
-            return claude.reconnect(self.adapter_path(), &session, start, cx);
+            return claude.reconnect(&self.launch(&chat.owner), &session, start, cx);
         }
         let chat = self.chats.remove(index);
         if Layout::is_unstarted(&chat.id) {
@@ -463,7 +463,7 @@ impl Workspace {
         let session = self
             .services
             .claude
-            .open(self.adapter_path(), folder, start, cx);
+            .open(&self.launch(&owner), folder, start, cx);
         self.follow(id, owner, session, window, cx);
     }
 

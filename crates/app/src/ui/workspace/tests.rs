@@ -1,6 +1,7 @@
 use std::{
     cell::RefCell,
     fs,
+    path::Path,
     process::Command as Process,
     time::{Duration, Instant},
 };
@@ -24,7 +25,7 @@ use crate::{
         acp::{Command, Event, Failure, History, Start},
         notifier::{Target, Toast},
     },
-    claude::AcpClaude,
+    claude::{AcpClaude, Launch},
     session::Phase,
 };
 
@@ -39,6 +40,7 @@ struct Opened {
     start: Start,
     events: UnboundedSender<Event>,
     commands: UnboundedReceiver<Command>,
+    launch: Launch,
 }
 
 #[derive(Default)]
@@ -49,26 +51,23 @@ struct FakeClaude {
     managed: RefCell<Vec<(String, Option<String>)>>,
     /// Why the next rename or deletion fails.
     refusal: RefCell<Option<Failure>>,
+    /// For whom past sessions were listed.
+    listed: RefCell<Vec<(Launch, Vec<PathBuf>)>>,
     /// Runs Claude Code instead.
     real: bool,
 }
 
 impl Claude for FakeClaude {
-    fn open(
-        &self,
-        adapter: Option<&Path>,
-        cwd: PathBuf,
-        start: Start,
-        cx: &mut App,
-    ) -> Entity<Session> {
+    fn open(&self, launch: &Launch, cwd: PathBuf, start: Start, cx: &mut App) -> Entity<Session> {
         if self.real {
-            return AcpClaude.open(adapter, cwd, start, cx);
+            return AcpClaude.open(launch, cwd, start, cx);
         }
         let (events, receiver) = unbounded();
         let (sender, commands) = unbounded();
         events.unbounded_send(Event::Features(FEATURES)).unwrap();
         let session = cx.new(|cx| Session::new(cwd.clone(), sender, receiver, cx));
         self.opened.borrow_mut().push(Opened {
+            launch: launch.clone(),
             cwd,
             start,
             events,
@@ -79,12 +78,15 @@ impl Claude for FakeClaude {
 
     fn past_sessions(
         &self,
-        adapter: Option<&Path>,
+        launch: &Launch,
         folders: Vec<PathBuf>,
     ) -> BoxFuture<'static, Result<History, Failure>> {
         if self.real {
-            return AcpClaude.past_sessions(adapter, folders);
+            return AcpClaude.past_sessions(launch, folders);
         }
+        self.listed
+            .borrow_mut()
+            .push((launch.clone(), folders.clone()));
         let past = self.past.clone();
         let sessions = folders.into_iter().map(|folder| (folder, past.clone()));
         let history = History {
@@ -94,15 +96,9 @@ impl Claude for FakeClaude {
         async move { Ok(history) }.boxed()
     }
 
-    fn reconnect(
-        &self,
-        adapter: Option<&Path>,
-        session: &Entity<Session>,
-        start: Start,
-        cx: &mut App,
-    ) {
+    fn reconnect(&self, launch: &Launch, session: &Entity<Session>, start: Start, cx: &mut App) {
         if self.real {
-            return AcpClaude.reconnect(adapter, session, start, cx);
+            return AcpClaude.reconnect(launch, session, start, cx);
         }
         let (events, receiver) = unbounded();
         let (sender, commands) = unbounded();
@@ -110,6 +106,7 @@ impl Claude for FakeClaude {
         let cwd = session.read(cx).cwd().to_owned();
         session.update(cx, |session, cx| session.attach(sender, receiver, cx));
         self.opened.borrow_mut().push(Opened {
+            launch: launch.clone(),
             cwd,
             start,
             events,
@@ -119,23 +116,23 @@ impl Claude for FakeClaude {
 
     fn rename(
         &self,
-        adapter: Option<&Path>,
+        launch: &Launch,
         session_id: String,
         title: String,
     ) -> BoxFuture<'static, Result<(), Failure>> {
         if self.real {
-            return AcpClaude.rename(adapter, session_id, title);
+            return AcpClaude.rename(launch, session_id, title);
         }
         self.manage(session_id, Some(title))
     }
 
     fn delete(
         &self,
-        adapter: Option<&Path>,
+        launch: &Launch,
         session_id: String,
     ) -> BoxFuture<'static, Result<(), Failure>> {
         if self.real {
-            return AcpClaude.delete(adapter, session_id);
+            return AcpClaude.delete(launch, session_id);
         }
         self.manage(session_id, None)
     }
@@ -530,6 +527,50 @@ fn tabs_activate_reorder_close_and_survive_a_restart(cx: &mut TestAppContext) {
     app.keys(secondary!("w"));
     app.keys(secondary!("w"));
     assert!(app.saved().layout.tabs.is_empty());
+}
+
+#[gpui::test]
+fn each_project_and_bot_runs_claude_in_its_account(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Fixture::with(
+        folder,
+        FakeClaude::default(),
+        |state, root| {
+            for name in ["work", "home"] {
+                fs::create_dir_all(root.join(name)).unwrap();
+                state.add_project(&root.join(name));
+            }
+            let work = state
+                .save_account(None, "Work", "/cfg/work".into())
+                .unwrap();
+            let home = state
+                .save_account(None, "Home", "/cfg/home".into())
+                .unwrap();
+            state.set_default_account(Some(work));
+            state.set_account(&Owner::Project(root.join("home")), Some(home));
+        },
+        cx,
+    );
+    let account = |launch: &Launch| launch.account.clone();
+    // Each account lists its own history.
+    let mut listed: Vec<_> = (app.claude.listed.borrow().iter())
+        .map(|(launch, folders)| (account(launch), folders.len()))
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [(Some("/cfg/home".into()), 1), (Some("/cfg/work".into()), 1)]
+    );
+
+    app.click("new-session-work");
+    app.click("new-session-home");
+    let opened = app.claude.opened.borrow();
+    assert_eq!(
+        account(&opened[0].launch),
+        Some("/cfg/work".into()),
+        "the default"
+    );
+    assert_eq!(account(&opened[1].launch), Some("/cfg/home".into()));
 }
 
 #[gpui::test]

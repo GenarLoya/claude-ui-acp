@@ -36,7 +36,7 @@ fn main() {
                 role: None,
                 model: None,
             };
-            let session = AcpClaude.open(None, folder.clone(), start, cx);
+            let session = AcpClaude.open(&Default::default(), folder.clone(), start, cx);
             session.update(cx, |session, cx| session.prompt(prompt, cx));
 
             let (clicks, _) = unbounded();

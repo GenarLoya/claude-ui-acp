@@ -11,7 +11,7 @@ mod tabs;
 
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
 };
 
@@ -46,7 +46,7 @@ use crate::{
         acp::{Features, PastSession},
         notifier::Notifier,
     },
-    claude::Claude,
+    claude::{Claude, Launch},
     session::Session,
 };
 use panels::{ProjectPanels, ProjectWatch};
@@ -242,7 +242,7 @@ impl Workspace {
             _subscriptions: subscriptions,
         };
         this.check_folders();
-        this.read_past_sessions(this.known_folders(), cx);
+        this.read_past_sessions(this.known_owners(), cx);
         this.tab_changed(window, cx);
         this.start_clock(window, cx);
         // The window closes only once the user agrees to lose unsaved files.
@@ -290,8 +290,15 @@ impl Workspace {
         }
     }
 
-    fn adapter_path(&self) -> Option<&Path> {
-        self.state.settings.adapter_path.as_deref()
+    /// How to run Claude Code for `owner`, with its account.
+    fn launch(&self, owner: &Owner) -> Launch {
+        Launch {
+            adapter: self.state.settings.adapter_path.clone(),
+            account: self
+                .state
+                .account_of(owner)
+                .map(|account| account.folder.clone()),
+        }
     }
 
     /// The folder in which `owner`'s sessions run.
@@ -308,6 +315,7 @@ impl Workspace {
                 path: path.clone(),
                 muted: false,
                 archived: Vec::new(),
+                account: None,
             }
             .name()
             .into(),
@@ -320,17 +328,18 @@ impl Workspace {
         }
     }
 
-    fn known_folders(&self) -> Vec<PathBuf> {
-        let projects = self.state.projects.iter().map(|project| &project.path);
-        let bots = self.state.bots.iter().map(|bot| &bot.folder);
-        let folders: HashSet<_> = projects.chain(bots).cloned().collect();
-        folders.into_iter().collect()
+    fn known_owners(&self) -> Vec<Owner> {
+        let projects =
+            (self.state.projects.iter()).map(|project| Owner::Project(project.path.clone()));
+        let bots = self.state.bots.iter().map(|bot| Owner::Bot(bot.id.clone()));
+        projects.chain(bots).collect()
     }
 
     fn check_folders(&mut self) {
         self.missing_folders = self
-            .known_folders()
-            .into_iter()
+            .known_owners()
+            .iter()
+            .filter_map(|owner| self.folder(owner))
             .filter(|folder| !folder.is_dir())
             .collect();
     }

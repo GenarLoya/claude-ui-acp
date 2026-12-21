@@ -111,6 +111,7 @@ impl AppState {
             muted: false,
             primary_session: None,
             older_sessions: Vec::new(),
+            account: None,
         });
         Ok(id)
     }

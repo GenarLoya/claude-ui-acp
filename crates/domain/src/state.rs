@@ -10,6 +10,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::account::Account;
+
 /// The schema version this build reads and writes.
 pub const VERSION: u32 = 1;
 
@@ -47,6 +49,9 @@ pub struct Project {
     /// Sessions that the sidebar shows only on request.
     #[serde(default)]
     pub archived: Vec<String>,
+    /// The Claude account its sessions use, by id; `None` is the default one.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -68,6 +73,9 @@ pub struct Bot {
     /// Sessions that "New chat" replaced.
     #[serde(default)]
     pub older_sessions: Vec<String>,
+    /// The Claude account its sessions use, by id; `None` is the default one.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 /// What a chat belongs to.
@@ -89,6 +97,11 @@ pub struct Settings {
     pub notify_done: bool,
     pub notify_failed: bool,
     pub appearance: Appearance,
+    /// The Claude accounts besides the one Claude Code uses on its own.
+    pub accounts: Vec<Account>,
+    /// The account of projects and bots that name none; `None` is the one
+    /// Claude Code uses on its own.
+    pub default_account: Option<String>,
 }
 
 impl Default for Settings {
@@ -99,6 +112,8 @@ impl Default for Settings {
             notify_done: true,
             notify_failed: true,
             appearance: Appearance::default(),
+            accounts: Vec::new(),
+            default_account: None,
         }
     }
 }
@@ -645,6 +660,7 @@ mod tests {
                 path: "/work/demo".into(),
                 muted: true,
                 archived: vec!["s9".into()],
+                account: None,
             }],
             bots: vec![Bot {
                 id: "bot-1".into(),
@@ -656,6 +672,7 @@ mod tests {
                 muted: false,
                 primary_session: Some("session-2".into()),
                 older_sessions: vec!["session-1".into()],
+                account: None,
             }],
             settings: Settings {
                 adapter_path: Some("/opt/claude-agent-acp".into()),

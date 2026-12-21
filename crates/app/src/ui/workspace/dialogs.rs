@@ -40,7 +40,7 @@ impl Workspace {
     /// Adds a folder, or selects the project that it already is.
     pub fn add_project(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.add_project(&path) {
-            self.read_past_sessions(vec![path.clone()], cx);
+            self.read_past_sessions(vec![Owner::Project(path.clone())], cx);
         }
         self.select_project(path, window, cx);
     }
@@ -141,8 +141,7 @@ impl Workspace {
                         .state
                         .save_bot(id.as_deref(), draft)
                         .map_err(|e| e.to_string())?;
-                    let folder = this.state.bot(&id).map(|bot| bot.folder.clone());
-                    this.read_past_sessions(folder.into_iter().collect(), cx);
+                    this.read_past_sessions(vec![Owner::Bot(id)], cx);
                     this.check_folders();
                     this.save(cx);
                     Ok(())

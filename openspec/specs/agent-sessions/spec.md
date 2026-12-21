@@ -207,3 +207,10 @@ The chat SHALL show the agent's notices about the session apart from the convers
 #### Scenario: Dismiss
 - **WHEN** the user dismisses a notice
 - **THEN** it disappears, and the conversation does not change
+
+### Requirement: Claude accounts
+Each project and bot SHALL run Claude Code in a Claude account: its own, else the default account, else the one Claude Code uses on its own. An account SHALL be a folder of Claude Code's configuration, which the app passes as `CLAUDE_CONFIG_DIR` when it starts the adapter to open, resume, list, rename or delete sessions. The login command that a chat shows SHALL use the same account.
+
+#### Scenario: A project with its own account
+- **WHEN** the default account is Work and the project "home" uses the account Home
+- **THEN** a new chat of "home" runs with Home's folder, a chat of any other project runs with Work's folder, and each account lists the past sessions of its own projects

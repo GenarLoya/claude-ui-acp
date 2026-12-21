@@ -145,14 +145,23 @@ impl Workspace {
         let this = cx.entity();
         let form = cx.new(|cx| {
             let save = move |title, window: &mut Window, cx: &mut gpui::App| {
-                this.update(cx, |this, cx| this.rename(id.clone(), title, window, cx));
+                this.update(cx, |this, cx| {
+                    this.rename(&owner, id.clone(), title, window, cx)
+                });
             };
             RenameForm::new(title, save, window, cx)
         });
         open_form("Rename chat", form, window, cx);
     }
 
-    fn rename(&mut self, id: String, title: String, window: &Window, cx: &mut Context<Self>) {
+    fn rename(
+        &mut self,
+        owner: &Owner,
+        id: String,
+        title: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         // An open session answers with its new title.
         if let Some(chat) = self.chat(&id)
             && *chat.session.read(cx).phase() == Phase::Open
@@ -160,7 +169,7 @@ impl Workspace {
             return chat.session.read(cx).rename(title);
         }
         let claude = self.services.claude.clone();
-        let renamed = claude.rename(self.adapter_path(), id.clone(), title.clone());
+        let renamed = claude.rename(&self.launch(owner), id.clone(), title.clone());
         self.manage(
             id.clone(),
             renamed,
@@ -180,7 +189,7 @@ impl Workspace {
             role: self.role(&owner),
         };
         let claude = self.services.claude.clone();
-        let session = claude.open(self.adapter_path(), folder, start, cx);
+        let session = claude.open(&self.launch(&owner), folder, start, cx);
         self.add_session(owner, session.clone(), window, cx);
         if let Some(chat) = self.chats.iter_mut().find(|chat| chat.session == session) {
             chat.forked = true;
@@ -205,13 +214,13 @@ impl Workspace {
             window,
             cx,
             move |window, cx| {
-                this.update(cx, |this, cx| this.delete(id.clone(), window, cx));
+                this.update(cx, |this, cx| this.delete(&owner, id.clone(), window, cx));
             },
         );
     }
 
     /// Stops the session, and then deletes its history.
-    fn delete(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete(&mut self, owner: &Owner, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.chats.iter().position(|chat| chat.id == id);
         let ended = index.map(|index| {
             // The row stays until the history is gone.
@@ -224,7 +233,7 @@ impl Workspace {
 
         let timer = cx.background_executor().timer(SHUT_DOWN);
         let claude = self.services.claude.clone();
-        let deleted = claude.delete(self.adapter_path(), id.clone());
+        let deleted = claude.delete(&self.launch(owner), id.clone());
         let deleted = async move {
             // Otherwise the adapter could write the history again.
             if let Some(ended) = ended {

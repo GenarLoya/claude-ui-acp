@@ -1,6 +1,9 @@
 //! The left sidebar: bots, or projects with their sessions.
 
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 use chrono::{DateTime, Utc};
 use domain::{
@@ -24,6 +27,7 @@ use gpui_component::{
 };
 
 use super::Workspace;
+use crate::claude::Launch;
 use crate::ui::settings_view::title;
 
 const PAGES: [SettingsPage; 4] = [
@@ -89,19 +93,30 @@ fn color(text: &str) -> Option<Hsla> {
 }
 
 impl Workspace {
-    /// Asks Claude Code for its history of `folders`.
-    pub(super) fn read_past_sessions(&self, folders: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let folders: Vec<_> = folders
-            .into_iter()
-            .filter(|folder| folder.is_dir())
-            .collect();
-        if folders.is_empty() {
-            return;
+    /// Asks Claude Code for the history of the folders of `owners`, in the
+    /// account of each.
+    pub(super) fn read_past_sessions(&self, owners: Vec<Owner>, cx: &mut Context<Self>) {
+        let mut by_launch: HashMap<Launch, Vec<PathBuf>> = HashMap::new();
+        for owner in &owners {
+            if let Some(folder) = self.folder(owner).filter(|folder| folder.is_dir()) {
+                let folders = by_launch.entry(self.launch(owner)).or_default();
+                if !folders.contains(&folder) {
+                    folders.push(folder);
+                }
+            }
         }
-        let sessions = self
-            .services
-            .claude
-            .past_sessions(self.adapter_path(), folders);
+        for (launch, folders) in by_launch {
+            self.read_past_sessions_of(&launch, folders, cx);
+        }
+    }
+
+    fn read_past_sessions_of(
+        &self,
+        launch: &Launch,
+        folders: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let sessions = self.services.claude.past_sessions(launch, folders);
         let sessions = cx.background_executor().spawn(sessions);
         cx.spawn(async move |this, cx| {
             let sessions = sessions.await;
