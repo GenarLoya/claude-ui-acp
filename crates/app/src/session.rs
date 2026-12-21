@@ -1,8 +1,10 @@
 //! A running Claude Code session: its chat, and the commands to its adapter.
 
 use std::{
+    collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use agent_client_protocol::AcpAgentConfig;
@@ -64,6 +66,10 @@ pub struct Session {
     context: Option<ContextUse>,
     /// What the agent told and the user has not dismissed.
     notices: Vec<AgentNotice>,
+    /// The user message that started the running turn, and when.
+    turn_started: Option<(usize, Instant)>,
+    /// How long the turns of this run of the app worked, by their user message.
+    worked: HashMap<usize, Duration>,
     commands: UnboundedSender<Command>,
     _receive: Task<()>,
     /// The adapter, which ends when this is dropped. Tests have none.
@@ -104,6 +110,8 @@ impl Session {
             slash_commands: Vec::new(),
             context: None,
             notices: Vec::new(),
+            turn_started: None,
+            worked: HashMap::new(),
             commands,
             _receive: Self::follow(events, cx),
             process: None,
@@ -203,6 +211,12 @@ impl Session {
 
     pub fn notices(&self) -> &[AgentNotice] {
         &self.notices
+    }
+
+    /// How long the turn that the user message at `user` started worked.
+    /// `None` for a turn of an earlier run of the app.
+    pub fn worked(&self, user: usize) -> Option<Duration> {
+        self.worked.get(&user).copied()
     }
 
     pub fn dismiss_notice(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -355,7 +369,15 @@ impl Session {
         let state = self.chat.state();
         // A loaded past also ends turns.
         let done = self.phase == Phase::Open && update == Update::TurnEnded(TurnEnd::Done);
+        let starts = matches!(update, Update::PromptSent(_)) && self.turn_started.is_none();
+        let ends = matches!(update, Update::TurnEnded(_));
         let changed = self.chat.apply(update);
+        if self.phase == Phase::Open && starts {
+            self.turn_started = Some((self.chat.entries().len() - 1, Instant::now()));
+        }
+        if ends && let Some((user, started)) = self.turn_started.take() {
+            self.worked.insert(user, started.elapsed());
+        }
         // Until the session is open, these are its past.
         if self.phase == Phase::Open {
             self.last_activity = Some(Utc::now());

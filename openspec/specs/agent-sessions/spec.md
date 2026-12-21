@@ -32,6 +32,14 @@ The chat SHALL render user messages, streamed agent text as Markdown, thinking b
 - **WHEN** the agent reports a tool call that edits a file
 - **THEN** the chat shows the tool call with its status and a collapsible diff, and clicking the file path opens it in a file tab
 
+#### Scenario: A finished turn
+- **WHEN** a turn ends
+- **THEN** the chat shows the user message, a "Worked for 4m 29s" line and the final answer; the work between them (thoughts, tool calls, permissions, forms) is folded under that line, which shows it again when clicked. A turn of an earlier run of the app says only "Worked"
+
+#### Scenario: A running command
+- **WHEN** a tool call is pending or running
+- **THEN** its status is a grid of twinkling squares and its title fades in and out until it finishes
+
 ### Requirement: Prompting, steering and stop
 The user SHALL be able to send prompts, mention files with `@`, queue messages while a turn runs, steer a queued message into the running turn, and stop a running turn.
 

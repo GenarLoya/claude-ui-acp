@@ -587,6 +587,9 @@ fn a_session_tab_shows_its_state(cx: &mut TestAppContext) {
     app.chat(0, Update::TurnEnded(TurnEnd::Done));
     assert!(!app.shows("working-0") && app.shows("done-0") && app.shows("done-s1"));
 
+    // The work of the turn folds when it ends.
+    assert!(!app.shows("file-1-0"));
+    app.click("worked-0");
     app.click("file-1-0");
     let layout = app.state().layout;
     let file = Tab::File {

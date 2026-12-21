@@ -321,6 +321,38 @@ impl Chat {
         })
     }
 
+    /// The user message whose turn the entry at `index` is part of.
+    pub fn turn_of(&self, index: usize) -> Option<usize> {
+        self.entries[..=index.min(self.entries.len().checked_sub(1)?)]
+            .iter()
+            .rposition(|entry| matches!(entry, Entry::User(_)))
+    }
+
+    /// The work of the finished turn that the user message at `user` started:
+    /// what came between the message and the final answer. `None` while the
+    /// turn runs, or for a turn without work.
+    pub fn work(&self, user: usize) -> Option<Range<usize>> {
+        if !matches!(self.entries.get(user), Some(Entry::User(_))) {
+            return None;
+        }
+        let next = self.entries[user + 1..]
+            .iter()
+            .position(|entry| matches!(entry, Entry::User(_)))
+            .map(|offset| user + 1 + offset);
+        let running = matches!(self.state, SessionState::Working | SessionState::NeedsYou);
+        if next.is_none() && running {
+            return None;
+        }
+        let end = next.unwrap_or(self.entries.len());
+        let is_final =
+            |entry: &Entry| matches!(entry, Entry::Agent(_) | Entry::Cancelled | Entry::Error(_));
+        let answer = self.entries[user + 1..end]
+            .iter()
+            .rposition(|entry| !is_final(entry))
+            .map_or(user + 1, |last| user + 2 + last);
+        (answer > user + 1).then_some(user + 1..answer)
+    }
+
     /// The tool call that launched the subagent which made the call at `index`.
     pub fn parent(&self, index: usize) -> Option<usize> {
         let Some(Entry::Tool(tool)) = self.entries.get(index) else {
@@ -745,6 +777,28 @@ mod tests {
             }
         });
         updates.collect()
+    }
+
+    #[test]
+    fn a_finished_turn_folds_its_work_up_to_the_answer() {
+        let mut chat = chat([
+            Update::PromptSent("fix it".into()),
+            Update::ThoughtChunk(message("t", "hmm")),
+            Update::Tool(tool("t1", ToolStatus::Done)),
+            Update::AgentChunk(message("a", "Fixed.")),
+        ]);
+        assert_eq!(chat.work(0), None, "not while it runs");
+        chat.apply(Update::TurnEnded(TurnEnd::Done));
+        assert_eq!(chat.work(0), Some(1..3));
+        assert_eq!(chat.turn_of(2), Some(0));
+        assert_eq!(chat.work(1), None, "only a user message starts a turn");
+
+        // A turn with only an answer has no work.
+        chat.apply(Update::PromptSent("thanks".into()));
+        chat.apply(Update::AgentChunk(message("b", "Sure.")));
+        assert_eq!(chat.work(0), Some(1..3), "a later message ends the turn");
+        chat.apply(Update::TurnEnded(TurnEnd::Done));
+        assert_eq!(chat.work(4), None);
     }
 
     #[test]

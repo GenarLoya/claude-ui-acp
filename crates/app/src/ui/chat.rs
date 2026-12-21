@@ -17,10 +17,11 @@ use domain::{
     form::FormAnswer,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
-    UniformListScrollHandle, Window, div, img, prelude::FluentBuilder as _, px,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClipboardItem, Context, Entity,
+    EventEmitter, ExternalPaths, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
+    UniformListScrollHandle, Window, bounce, div, ease_in_out, img, prelude::FluentBuilder as _,
+    px,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
@@ -30,7 +31,6 @@ use gpui_component::{
     h_flex,
     message_scroller::{MessageScroller, MessageScrollerState},
     skeleton::Skeleton,
-    spinner::Spinner,
     text::{TextView, TextViewState},
     v_flex,
 };
@@ -214,6 +214,50 @@ impl ChatView {
         self.sync(index..index + 1, cx);
     }
 
+    /// Shows or folds the work of the turn that the user message at `user` started.
+    fn toggle_work(&mut self, user: usize, open: bool, cx: &mut Context<Self>) {
+        let Some(work) = self.session.read(cx).chat().work(user) else {
+            return;
+        };
+        self.rows[user].open = Some(open);
+        self.sync(user..work.end, cx);
+    }
+
+    /// Whether the entry at `index` is work that its finished turn folds away.
+    fn is_folded(&self, index: usize, cx: &App) -> bool {
+        let chat = self.session.read(cx).chat();
+        chat.turn_of(index).is_some_and(|user| {
+            let open = self.rows.get(user).and_then(|row| row.open);
+            open != Some(true) && chat.work(user).is_some_and(|work| work.contains(&index))
+        })
+    }
+
+    /// "Worked for 4m 29s", which shows and folds the work of a finished turn.
+    fn render_worked(&self, user: usize, open: bool, cx: &Context<Self>) -> impl IntoElement {
+        let session = self.session.read(cx);
+        let label = match session.worked(user) {
+            Some(time) => format!("Worked for {}", duration(time)),
+            None => "Worked".into(),
+        };
+        let icon = if open {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+        h_flex()
+            .id(("worked", user))
+            .debug_selector(move || format!("worked-{user}"))
+            .mt_3()
+            .gap_1()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .cursor_pointer()
+            .hover(|this| this.text_color(cx.theme().foreground))
+            .child(label)
+            .child(Icon::new(icon).xsmall())
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_work(user, !open, cx)))
+    }
+
     fn open_link(&self, url: &str, cx: &mut Context<Self>) {
         match link_target(url, self.session.read(cx).cwd()) {
             LinkTarget::Web => cx.open_url(url),
@@ -268,6 +312,7 @@ impl ChatView {
         h_flex()
             .id(("header", index))
             .debug_selector(move || format!("header-{index}"))
+            .items_start()
             .gap_2()
             .min_w_0()
             .text_sm()
@@ -280,11 +325,11 @@ impl ChatView {
                 };
                 header
                     .cursor_pointer()
-                    .child(
+                    .child(first_line(
                         Icon::new(icon)
                             .xsmall()
                             .text_color(cx.theme().muted_foreground),
-                    )
+                    ))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, !open, cx)))
             })
     }
@@ -313,30 +358,17 @@ impl ChatView {
         };
         if matches!(entry, Entry::Tool(tool) if tool.parent.is_some())
             && self.session.read(cx).chat().parent(index).is_some()
+            || self.is_folded(index, cx)
         {
             return div().into_any_element();
         }
+        let work = self.session.read(cx).chat().work(index);
         let muted = cx.theme().muted_foreground;
         let content = match entry {
-            Entry::User(message) => div()
-                .px_3()
-                .py_2()
-                .rounded(cx.theme().radius)
-                .bg(cx.theme().secondary)
-                .child(message.text.clone())
-                .when(!row.images.is_empty(), |card| {
-                    let images = row.images.len();
-                    card.child(
-                        h_flex()
-                            .debug_selector(move || format!("images-{index}-{images}"))
-                            .flex_wrap()
-                            .gap_2()
-                            .children(
-                                row.images
-                                    .iter()
-                                    .map(|image| img(image.clone()).max_h(px(240.)).max_w_full()),
-                            ),
-                    )
+            Entry::User(message) => v_flex()
+                .child(self.render_user(index, message, row, cx))
+                .when(work.is_some(), |turn| {
+                    turn.child(self.render_worked(index, row.open == Some(true), cx))
                 })
                 .into_any_element(),
             Entry::Agent(_) => div()
@@ -401,6 +433,35 @@ impl ChatView {
             .into_any_element()
     }
 
+    fn render_user(
+        &self,
+        index: usize,
+        message: &domain::chat::Message,
+        row: &Row,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_2()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().secondary)
+            .child(message.text.clone())
+            .when(!row.images.is_empty(), |card| {
+                let images = row.images.len();
+                card.child(
+                    h_flex()
+                        .debug_selector(move || format!("images-{index}-{images}"))
+                        .flex_wrap()
+                        .gap_2()
+                        .children(
+                            row.images
+                                .iter()
+                                .map(|image| img(image.clone()).max_h(px(240.)).max_w_full()),
+                        ),
+                )
+            })
+    }
+
     fn render_tool(
         &self,
         index: usize,
@@ -413,21 +474,27 @@ impl ChatView {
         let exit_code = exit_code.filter(|code| *code != 0);
         let has_output = tool.output.as_ref().is_some_and(|it| !it.text().is_empty());
         let title = h_flex()
+            .items_start()
             .gap_2()
             .min_w_0()
-            .child(status_icon(tool.status, cx))
+            .child(first_line(status_icon(tool.status, cx)))
             .children(tool.subagent.clone().map(|kind| {
                 div()
                     .flex_none()
                     .text_color(cx.theme().muted_foreground)
                     .child(kind)
             }))
-            .child(
-                div()
+            .child({
+                let title = div()
+                    .debug_selector(move || format!("title-{index}"))
                     .min_w_0()
                     .when(!open, |title| title.truncate())
-                    .child(tool.title.clone()),
-            )
+                    .child(tool.title.clone());
+                match tool.status.is_finished() {
+                    true => title.into_any_element(),
+                    false => pulse(("pulse", index), title).into_any_element(),
+                }
+            })
             .children(exit_code.map(|code| {
                 div()
                     .debug_selector(move || format!("exit-code-{index}-{code}"))
@@ -838,6 +905,73 @@ fn patch(path: &Path, old: Option<&str>, new: &str) -> String {
         .to_string()
 }
 
+/// Centers `icon` on the first line of the small text beside it, so it stays
+/// at the top when that text wraps.
+fn first_line(icon: impl IntoElement) -> impl IntoElement {
+    // The height of a line of `text_sm`, at GPUI's default line height.
+    const LINE: f32 = 0.875 * 1.618;
+    h_flex()
+        .debug_selector(|| "first-line".into())
+        .flex_none()
+        .h(gpui::rems(LINE))
+        .child(icon)
+}
+
+/// "4m 29s", "12s" or "1h 3m".
+fn duration(time: Duration) -> String {
+    let seconds = time.as_secs();
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m {s}s"),
+        (h, m, _) => format!("{h}h {m}m"),
+    }
+}
+
+/// A grid of squares that twinkle while a tool runs.
+fn running_icon(cx: &App) -> AnyElement {
+    // Each square starts its pulse at another time, so the grid twinkles.
+    const PHASES: [f32; 9] = [0., 0.55, 0.25, 0.7, 0.1, 0.85, 0.4, 0.15, 0.6];
+    let color = cx.theme().success;
+    let cell = |index: usize| {
+        div()
+            .size(px(3.))
+            .rounded(px(0.5))
+            .bg(color)
+            .with_animation(
+                ("running-cell", index),
+                Animation::new(Duration::from_millis(1400)).repeat(),
+                move |cell, delta| {
+                    let phase = (delta + PHASES[index]) % 1.;
+                    let wave = 1. - (2. * phase - 1.).abs();
+                    cell.opacity(0.2 + 0.8 * wave)
+                },
+            )
+    };
+    v_flex()
+        .debug_selector(|| "running".into())
+        .flex_none()
+        .size(px(11.))
+        .gap(px(1.))
+        .children((0..3).map(|row| {
+            h_flex()
+                .gap(px(1.))
+                .children((0..3).map(|col| cell(row * 3 + col)))
+        }))
+        .into_any_element()
+}
+
+/// Text that fades in and out while what it names runs. It keeps its own
+/// layout, so a truncated line stays truncated.
+fn pulse(id: impl Into<gpui::ElementId>, text: gpui::Div) -> impl IntoElement {
+    text.with_animation(
+        id,
+        Animation::new(Duration::from_millis(1600))
+            .repeat()
+            .with_easing(bounce(ease_in_out)),
+        |text, delta| text.opacity(1. - 0.75 * delta),
+    )
+}
+
 fn status_icon(status: ToolStatus, cx: &App) -> AnyElement {
     let icon = |name, color| {
         Icon::new(name)
@@ -846,7 +980,7 @@ fn status_icon(status: ToolStatus, cx: &App) -> AnyElement {
             .into_any_element()
     };
     match status {
-        ToolStatus::Pending | ToolStatus::Running => Spinner::new().xsmall().into_any_element(),
+        ToolStatus::Pending | ToolStatus::Running => running_icon(cx),
         ToolStatus::Done => icon(IconName::Check, cx.theme().success),
         ToolStatus::Failed => icon(IconName::CircleX, cx.theme().danger),
         ToolStatus::Cancelled => icon(IconName::Minus, cx.theme().muted_foreground),
@@ -1050,6 +1184,64 @@ mod tests {
                 "{width}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn a_finished_turn_shows_its_answer_and_folds_its_work(cx: &mut TestAppContext) {
+        let (events, _, _, cx) = open(cx);
+        let send = |event, cx: &mut VisualTestContext| {
+            events.unbounded_send(event).unwrap();
+            settle(cx);
+        };
+        send(
+            Event::Opened {
+                session_id: "s".into(),
+            },
+            cx,
+        );
+        send(Event::Chat(Update::PromptSent("hi".into())), cx);
+        let run = |status| ToolUpdate {
+            id: "t".into(),
+            title: Some(format!("cargo test {}", "--long-flag ".repeat(40))),
+            status: Some(status),
+            output: Some(OutputUpdate::Append("ok".into())),
+            ..ToolUpdate::default()
+        };
+        // A running command twinkles, and its work shows as it goes.
+        send(Event::Chat(Update::Tool(run(ToolStatus::Running))), cx);
+        assert!(cx.debug_bounds("running").is_some());
+        // A long title is cut short in its card while it pulses.
+        let title = cx.debug_bounds("title-1").unwrap();
+        assert!(title.right() <= cx.debug_bounds("entry-1").unwrap().right());
+        // Open while it runs, the title wraps and the icons stay on its first line.
+        let title = cx.debug_bounds("title-1").unwrap();
+        let icon = cx.debug_bounds("running").unwrap();
+        assert!(title.size.height > px(40.), "it wraps");
+        assert!(icon.top() - title.top() < px(8.), "{icon:?} {title:?}");
+        send(Event::Chat(Update::Tool(run(ToolStatus::Done))), cx);
+        assert!(cx.debug_bounds("running").is_none());
+        send(Event::Chat(Update::AgentChunk(chunk("All green."))), cx);
+        assert!(cx.debug_bounds("entry-1").is_some());
+        assert!(cx.debug_bounds("worked-0").is_none());
+
+        // Once it ends, only the answer shows, below what the work took.
+        send(Event::Chat(Update::TurnEnded(TurnEnd::Done)), cx);
+        assert!(cx.debug_bounds("entry-1").is_none());
+        assert!(cx.debug_bounds("entry-2").is_some());
+        let worked = cx.debug_bounds("worked-0").unwrap();
+        assert!(worked.top() < cx.debug_bounds("entry-2").unwrap().top());
+        click(cx, "worked-0");
+        assert!(cx.debug_bounds("entry-1").is_some());
+        click(cx, "worked-0");
+        assert!(cx.debug_bounds("entry-1").is_none());
+    }
+
+    #[test]
+    fn says_how_long_a_turn_worked() {
+        let time = |seconds| duration(Duration::from_secs(seconds));
+        assert_eq!(time(12), "12s");
+        assert_eq!(time(269), "4m 29s");
+        assert_eq!(time(3780), "1h 3m");
     }
 
     #[gpui::test]
@@ -1467,6 +1659,9 @@ mod tests {
         let (id, answer) = ("2".to_owned(), FormAnswer::Skipped);
         assert_eq!(sent(cx), Some(Command::AnswerForm { id, answer }));
         send(Update::TurnEnded(TurnEnd::Cancelled), cx);
+        // The ended turn folds its work, the forms too.
+        assert!(cx.debug_bounds("answers-cancelled-2").is_none());
+        click(cx, "worked-0");
         assert!(cx.debug_bounds("answers-cancelled-2").is_some());
     }
 }
