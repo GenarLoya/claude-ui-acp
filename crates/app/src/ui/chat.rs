@@ -12,7 +12,8 @@ use std::{
 
 use domain::{
     chat::{
-        Answer, Chat, Entry, Permission, PlanStatus, PlanStep, ToolCall, ToolContent, ToolStatus,
+        Answer, Chat, Entry, Permission, PlanStatus, PlanStep, ToolCall, ToolContent, ToolKind,
+        ToolStatus,
     },
     form::FormAnswer,
 };
@@ -477,7 +478,7 @@ impl ChatView {
             .items_start()
             .gap_2()
             .min_w_0()
-            .child(first_line(status_icon(tool.status, cx)))
+            .child(first_line(tool_icon(tool, cx)))
             .children(tool.subagent.clone().map(|kind| {
                 div()
                     .flex_none()
@@ -845,7 +846,7 @@ fn render_children(chat: &Chat, id: &str, cx: &App) -> AnyElement {
                     h_flex()
                         .gap_2()
                         .min_w_0()
-                        .child(status_icon(tool.status, cx))
+                        .child(tool_icon(tool, cx))
                         .child(div().min_w_0().truncate().child(tool.title.clone())),
                 )
                 .when(tool.subagent.is_some(), |line| {
@@ -931,7 +932,7 @@ fn duration(time: Duration) -> String {
 fn running_icon(cx: &App) -> AnyElement {
     // Each square starts its pulse at another time, so the grid twinkles.
     const PHASES: [f32; 9] = [0., 0.55, 0.25, 0.7, 0.1, 0.85, 0.4, 0.15, 0.6];
-    let color = cx.theme().success;
+    let color = cx.theme().primary;
     let cell = |index: usize| {
         div()
             .size(px(3.))
@@ -970,6 +971,31 @@ fn pulse(id: impl Into<gpui::ElementId>, text: gpui::Div) -> impl IntoElement {
             .with_easing(bounce(ease_in_out)),
         |text, delta| text.opacity(1. - 0.75 * delta),
     )
+}
+
+/// What a tool call does once it is done: a book reads, a pencil writes, a
+/// terminal runs a command and a wrench is any other tool. Until then, its
+/// status.
+fn tool_icon(tool: &ToolCall, cx: &App) -> AnyElement {
+    use gpui_kit_assets::IconName as Kit;
+    if tool.status != ToolStatus::Done || tool.subagent.is_some() {
+        return status_icon(tool.status, cx);
+    }
+    let name = match tool.kind {
+        ToolKind::Read | ToolKind::Search => Kit::Book,
+        ToolKind::Edit | ToolKind::Delete | ToolKind::Move => Kit::Pencil,
+        ToolKind::Execute => Kit::SquareTerminal,
+        ToolKind::Think | ToolKind::Fetch | ToolKind::Other => Kit::Wrench,
+    };
+    let selector = format!("kind-{:?}", tool.kind);
+    div()
+        .debug_selector(move || selector)
+        .child(
+            Icon::new(name)
+                .xsmall()
+                .text_color(cx.theme().muted_foreground),
+        )
+        .into_any_element()
 }
 
 fn status_icon(status: ToolStatus, cx: &App) -> AnyElement {
@@ -1203,6 +1229,7 @@ mod tests {
         let run = |status| ToolUpdate {
             id: "t".into(),
             title: Some(format!("cargo test {}", "--long-flag ".repeat(40))),
+            kind: Some(ToolKind::Execute),
             status: Some(status),
             output: Some(OutputUpdate::Append("ok".into())),
             ..ToolUpdate::default()
@@ -1220,6 +1247,7 @@ mod tests {
         assert!(icon.top() - title.top() < px(8.), "{icon:?} {title:?}");
         send(Event::Chat(Update::Tool(run(ToolStatus::Done))), cx);
         assert!(cx.debug_bounds("running").is_none());
+        assert!(cx.debug_bounds("kind-Execute").is_some(), "a done command shows a terminal");
         send(Event::Chat(Update::AgentChunk(chunk("All green."))), cx);
         assert!(cx.debug_bounds("entry-1").is_some());
         assert!(cx.debug_bounds("worked-0").is_none());

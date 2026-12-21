@@ -38,7 +38,7 @@ The chat SHALL render user messages, streamed agent text as Markdown, thinking b
 
 #### Scenario: A running command
 - **WHEN** a tool call is pending or running
-- **THEN** its status is a grid of twinkling squares and its title fades in and out until it finishes
+- **THEN** its status is a grid of twinkling squares in the theme's primary color and its title fades in and out until it finishes; once done, its icon says what it did: a book for a read or search, a pencil for an edit, a terminal for a command and a wrench for any other tool
 
 ### Requirement: Prompting, steering and stop
 The user SHALL be able to send prompts, mention files with `@`, queue messages while a turn runs, steer a queued message into the running turn, and stop a running turn.
