@@ -2,20 +2,30 @@
 
 use std::path::Path;
 
-use domain::state::{Settings, SettingsPage};
+use domain::state::{Appearance, Settings, SettingsPage, ThemeChoice};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, px,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _,
+    ActiveTheme as _, Selectable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
     input::{Input, InputEvent, InputState},
+    searchable_list::SearchableVec,
+    select::{Select, SelectEvent, SelectState},
     switch::Switch,
     v_flex,
 };
 
-use super::dialogs::field;
+use super::{agents_panel::AgentsPanel, dialogs::field};
+use crate::appearance;
+
+/// The first choice of a font, which leaves it to the theme or the app.
+const DEFAULT_FONT: &str = "Default";
+
+type Choices = SelectState<SearchableVec<SharedString>>;
 
 /// The settings have these values now.
 pub struct SettingsChanged(pub Settings);
@@ -24,7 +34,15 @@ pub struct SettingsView {
     settings: Settings,
     page: SettingsPage,
     adapter: Entity<InputState>,
-    _subscription: Subscription,
+    /// The subagents of the user, and of the project that shows.
+    user_agents: Entity<AgentsPanel>,
+    project_agents: Entity<AgentsPanel>,
+    /// The fonts and sizes of the interface and of code.
+    font: Entity<Choices>,
+    font_size: Entity<Choices>,
+    mono_font: Entity<Choices>,
+    mono_font_size: Entity<Choices>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<SettingsChanged> for SettingsView {}
@@ -33,6 +51,7 @@ impl SettingsView {
     pub fn new(
         settings: Settings,
         page: SettingsPage,
+        [user_agents, project_agents]: [Entity<AgentsPanel>; 2],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -51,12 +70,128 @@ impl SettingsView {
                 this.changed(cx);
             }
         });
+        let mut fonts = cx.text_system().all_font_names();
+        fonts.sort_unstable();
+        fonts.dedup();
+        let fonts = || {
+            let fonts = fonts.iter().map(|font| SharedString::from(font.clone()));
+            std::iter::once(DEFAULT_FONT.into())
+                .chain(fonts)
+                .collect::<Vec<_>>()
+        };
+        let sizes = |range: std::ops::RangeInclusive<u8>| {
+            range
+                .map(|size| SharedString::from(size.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let current = &settings.appearance;
+        let font = choices(
+            fonts(),
+            current.font.as_deref().unwrap_or(DEFAULT_FONT),
+            window,
+            cx,
+        );
+        let mono_font = choices(
+            fonts(),
+            current.mono_font.as_deref().unwrap_or(DEFAULT_FONT),
+            window,
+            cx,
+        );
+        let font_size = choices(sizes(10..=24), &current.font_size.to_string(), window, cx);
+        let mono_font_size = choices(
+            sizes(10..=24),
+            &current.mono_font_size.to_string(),
+            window,
+            cx,
+        );
+        let font_choice = |appearance: &mut Appearance, value: &str| {
+            appearance.font = Some(value.to_owned()).filter(|font| font != DEFAULT_FONT);
+        };
+        let mono_choice = |appearance: &mut Appearance, value: &str| {
+            appearance.mono_font = Some(value.to_owned()).filter(|font| font != DEFAULT_FONT);
+        };
+        let size_choice = |appearance: &mut Appearance, value: &str| {
+            appearance.font_size = value.parse().unwrap_or(appearance.font_size);
+        };
+        let mono_size_choice = |appearance: &mut Appearance, value: &str| {
+            appearance.mono_font_size = value.parse().unwrap_or(appearance.mono_font_size);
+        };
+        let _subscriptions = vec![
+            subscription,
+            follow(&font, font_choice, cx),
+            follow(&mono_font, mono_choice, cx),
+            follow(&font_size, size_choice, cx),
+            follow(&mono_font_size, mono_size_choice, cx),
+        ];
         Self {
             settings,
             page,
             adapter,
-            _subscription: subscription,
+            user_agents,
+            project_agents,
+            font,
+            font_size,
+            mono_font,
+            mono_font_size,
+            _subscriptions,
         }
+    }
+
+    fn change_appearance(&mut self, edit: impl FnOnce(&mut Appearance), cx: &mut Context<Self>) {
+        edit(&mut self.settings.appearance);
+        appearance::apply(&self.settings.appearance, cx);
+        self.changed(cx);
+    }
+
+    fn render_appearance(&self, cx: &Context<Self>) -> AnyElement {
+        let current = self.settings.appearance.theme;
+        let themes = [
+            (ThemeChoice::System, "System"),
+            (ThemeChoice::Light, "Light"),
+            (ThemeChoice::Dark, "Dark"),
+        ]
+        .map(|(theme, label)| {
+            let id = format!("theme-{label}");
+            let selector = id.clone();
+            div().debug_selector(move || selector).child(
+                Button::new(SharedString::from(id))
+                    .label(label)
+                    .small()
+                    .map(|button| match theme == current {
+                        true => button.selected(true),
+                        false => button.ghost(),
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.change_appearance(|appearance| appearance.theme = theme, cx);
+                    })),
+            )
+        });
+        let font = |id: &'static str, font: &Entity<Choices>, size: &Entity<Choices>| {
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .debug_selector(move || id.into())
+                        .child(Select::new(font).id(id)),
+                )
+                .child(
+                    div()
+                        .w(px(88.))
+                        .debug_selector(move || format!("{id}-size"))
+                        .child(Select::new(size).id(format!("{id}-size"))),
+                )
+        };
+        v_flex()
+            .gap_4()
+            .child(field("Theme", h_flex().gap_1().children(themes), cx))
+            .child(field("Font", font("font", &self.font, &self.font_size), cx))
+            .child(field(
+                "Code font",
+                font("mono-font", &self.mono_font, &self.mono_font_size),
+                cx,
+            ))
+            .into_any_element()
     }
 
     pub fn show(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
@@ -124,6 +259,36 @@ impl SettingsView {
     }
 }
 
+/// A list to pick one of `items` from, with `selected` picked.
+fn choices(
+    items: Vec<SharedString>,
+    selected: &str,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> Entity<Choices> {
+    let selected = SharedString::from(selected.to_owned());
+    cx.new(|cx| {
+        let searchable = items.len() > 20;
+        let mut state =
+            SelectState::new(SearchableVec::new(items), None, window, cx).searchable(searchable);
+        state.set_selected_value(&selected, window, cx);
+        state
+    })
+}
+
+/// Applies what the user picks in `list` to the appearance.
+fn follow(
+    list: &Entity<Choices>,
+    choice: fn(&mut Appearance, &str),
+    cx: &mut Context<SettingsView>,
+) -> Subscription {
+    cx.subscribe(list, move |this, _, SelectEvent::Confirm(value), cx| {
+        if let Some(value) = value {
+            this.change_appearance(|appearance| choice(appearance, value), cx);
+        }
+    })
+}
+
 /// A bare name is looked up in PATH when it runs.
 fn is_command(path: &Path) -> bool {
     path.is_file() || path.components().count() == 1
@@ -132,8 +297,11 @@ fn is_command(path: &Path) -> bool {
 /// The title of a page, in the sidebar and above the page.
 pub fn title(page: SettingsPage) -> &'static str {
     match page {
+        SettingsPage::Appearance => "Appearance",
         SettingsPage::Notifications => "Notifications",
         SettingsPage::ClaudeCode => "Claude Code",
+        SettingsPage::Subagents => "Subagents",
+        SettingsPage::Project => "Project",
     }
 }
 
@@ -154,8 +322,17 @@ const NOTIFICATIONS: [(&str, &str, Choice); 3] = [
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match self.page {
+            SettingsPage::Appearance => self.render_appearance(cx),
             SettingsPage::Notifications => self.render_notifications(cx),
             SettingsPage::ClaudeCode => self.render_claude_code(cx),
+            SettingsPage::Subagents => div()
+                .debug_selector(|| "user-agents".into())
+                .child(self.user_agents.clone())
+                .into_any_element(),
+            SettingsPage::Project => div()
+                .debug_selector(|| "project-agents".into())
+                .child(self.project_agents.clone())
+                .into_any_element(),
         };
         div()
             .id("settings-view")

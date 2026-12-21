@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Lets the user rename, delete and fork the sessions of a project or bot, and continue a session whose connection broke.
+Lets the user rename, delete and fork the sessions of a project or bot, archive the sessions of a project, and continue a session whose connection broke.
 
 ## Requirements
 
@@ -35,6 +35,21 @@ The user SHALL be able to delete any listed session that has a message, after co
 #### Scenario: Current chat of a bot
 - **WHEN** the user deletes the chat that a bot opens
 - **THEN** opening the bot starts a new chat
+
+### Requirement: Archive a session
+The user SHALL be able to archive a listed project session that has a message and is not working. An archived session SHALL keep its history, SHALL leave the project's session list, and SHALL be listed again, archived, when the user asks to see the project's archived sessions. The archived sessions SHALL be remembered across restarts.
+
+#### Scenario: Archive
+- **WHEN** the user archives a session of a project
+- **THEN** it leaves the project's session list, its tab closes, and Claude Code keeps its history
+
+#### Scenario: See and unarchive
+- **WHEN** the user opens the project's archived chats and unarchives one
+- **THEN** it is listed with the project's other sessions again
+
+#### Scenario: Working session
+- **WHEN** a session of a project is working
+- **THEN** it cannot be archived
 
 ### Requirement: Fork a session
 The user SHALL be able to fork a listed session that has a message and is not working. The fork SHALL be a new session of the same project or bot that starts with the history of the original, and the original SHALL not change.

@@ -28,6 +28,7 @@ fn main() {
         .run(move |cx| {
             gpui_component::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            claude_ui::assets::use_mono_font(cx);
             workspace::bind_keys(cx);
             cx.on_window_closed(|cx, _| cx.quit()).detach();
 
@@ -36,7 +37,7 @@ fn main() {
                 model: None,
             };
             let session = AcpClaude.open(None, folder.clone(), start, cx);
-            session.read(cx).prompt(prompt);
+            session.update(cx, |session, cx| session.prompt(prompt, cx));
 
             let (clicks, _) = unbounded();
             let window = cx.open_window(WindowOptions::default(), |window, cx| {

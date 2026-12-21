@@ -212,9 +212,45 @@ impl Session {
         }
     }
 
-    /// Sends a message, which joins the running turn if there is one.
-    pub fn prompt(&self, message: impl Into<Message>) {
-        self.send(Command::Prompt(message.into()));
+    /// Sends a message, or holds it until the running turn ends.
+    pub fn prompt(&mut self, message: impl Into<Message>, cx: &mut Context<Self>) {
+        if self.is_running() {
+            self.chat.enqueue(message.into());
+            cx.notify();
+        } else {
+            self.send(Command::Prompt(message.into()));
+        }
+    }
+
+    /// Sends a waiting message now, into the running turn if there is one.
+    pub fn steer_now(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(message) = self.chat.remove_waiting(index) {
+            self.send(Command::Prompt(message));
+            cx.notify();
+        }
+    }
+
+    /// Takes a waiting message out of the queue, to drop or change it.
+    pub fn remove_waiting(&mut self, index: usize, cx: &mut Context<Self>) -> Option<Message> {
+        let message = self.chat.remove_waiting(index);
+        cx.notify();
+        message
+    }
+
+    pub fn move_waiting(&mut self, index: usize, up: bool, cx: &mut Context<Self>) {
+        if up {
+            self.chat.move_up(index);
+        } else {
+            self.chat.move_down(index);
+        }
+        cx.notify();
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(
+            self.chat.state(),
+            SessionState::Working | SessionState::NeedsYou
+        )
     }
 
     pub fn answer_form(&self, id: String, answer: FormAnswer) {
@@ -300,10 +336,7 @@ impl Session {
                     let reason = failure.message.clone();
                     self.apply(Update::QueuedRefused { id, reason }, cx);
                 }
-                if matches!(
-                    self.chat.state(),
-                    SessionState::Working | SessionState::NeedsYou
-                ) {
+                if self.is_running() {
                     let reason = failure.message.clone();
                     self.apply(Update::TurnEnded(TurnEnd::Failed(reason)), cx);
                 }
@@ -320,6 +353,8 @@ impl Session {
 
     fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
         let state = self.chat.state();
+        // A loaded past also ends turns.
+        let done = self.phase == Phase::Open && update == Update::TurnEnded(TurnEnd::Done);
         let changed = self.chat.apply(update);
         // Until the session is open, these are its past.
         if self.phase == Phase::Open {
@@ -329,6 +364,127 @@ impl Session {
         if self.chat.state() != state {
             cx.emit(SessionEvent::StateChanged);
         }
+        // Only a normal end goes on; after a stop or a failure the user decides.
+        if done && let Some(message) = self.chat.take_next() {
+            self.send(Command::Prompt(message));
+        }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Entity, TestAppContext};
+
+    use super::*;
+
+    struct Harness {
+        session: Entity<Session>,
+        events: UnboundedSender<Event>,
+        commands: UnboundedReceiver<Command>,
+    }
+
+    impl Harness {
+        fn new(cx: &mut TestAppContext) -> Self {
+            let (events, receiver) = unbounded();
+            let (sender, commands) = unbounded();
+            let session = cx.new(|cx| Session::new("/work".into(), sender, receiver, cx));
+            let harness = Self {
+                session,
+                events,
+                commands,
+            };
+            harness.send(
+                Event::Opened {
+                    session_id: "s".into(),
+                },
+                cx,
+            );
+            harness
+        }
+
+        fn send(&self, event: Event, cx: &mut TestAppContext) {
+            self.events.unbounded_send(event).unwrap();
+            cx.run_until_parked();
+        }
+
+        fn prompt(&self, text: &str, cx: &mut TestAppContext) {
+            self.session
+                .update(cx, |session, cx| session.prompt(text, cx));
+        }
+
+        fn command(&mut self) -> Option<Command> {
+            self.commands.try_recv().ok()
+        }
+
+        fn waiting(&self, cx: &mut TestAppContext) -> Vec<String> {
+            self.session.read_with(cx, |session, _| {
+                let waiting = session.chat().waiting().iter();
+                waiting.map(|message| message.text.clone()).collect()
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn holds_messages_until_the_turn_ends(cx: &mut TestAppContext) {
+        let mut harness = Harness::new(cx);
+        harness.prompt("one", cx);
+        assert_eq!(harness.command(), Some(Command::Prompt("one".into())));
+        harness.send(Event::Chat(Update::PromptSent("one".into())), cx);
+
+        harness.prompt("two", cx);
+        harness.prompt("three", cx);
+        assert_eq!(harness.command(), None);
+        assert_eq!(harness.waiting(cx), ["two", "three"]);
+
+        harness.send(Event::Chat(Update::TurnEnded(TurnEnd::Done)), cx);
+        assert_eq!(harness.command(), Some(Command::Prompt("two".into())));
+        assert_eq!(harness.command(), None);
+        assert_eq!(harness.waiting(cx), ["three"]);
+    }
+
+    #[gpui::test]
+    fn keeps_the_queue_after_a_stop_or_a_failure(cx: &mut TestAppContext) {
+        let mut harness = Harness::new(cx);
+        for end in [TurnEnd::Cancelled, TurnEnd::Failed("no".into())] {
+            harness.send(Event::Chat(Update::PromptSent("go".into())), cx);
+            harness.prompt("next", cx);
+            harness.send(Event::Chat(Update::TurnEnded(end)), cx);
+            assert_eq!(harness.command(), None);
+        }
+        assert_eq!(harness.waiting(cx), ["next", "next"]);
+
+        // Idle, the queue is sent only when the user asks.
+        harness
+            .session
+            .update(cx, |session, cx| session.steer_now(1, cx));
+        assert_eq!(harness.command(), Some(Command::Prompt("next".into())));
+        assert_eq!(harness.waiting(cx), ["next"]);
+    }
+
+    #[gpui::test]
+    fn steers_edits_and_reorders_waiting_messages(cx: &mut TestAppContext) {
+        let mut harness = Harness::new(cx);
+        harness.send(Event::Chat(Update::PromptSent("go".into())), cx);
+        for text in ["a", "b", "c"] {
+            harness.prompt(text, cx);
+        }
+
+        harness
+            .session
+            .update(cx, |session, cx| session.steer_now(1, cx));
+        assert_eq!(harness.command(), Some(Command::Prompt("b".into())));
+
+        harness
+            .session
+            .update(cx, |session, cx| session.move_waiting(1, true, cx));
+        assert_eq!(harness.waiting(cx), ["c", "a"]);
+
+        let edited = harness
+            .session
+            .update(cx, |session, cx| session.remove_waiting(0, cx));
+        assert_eq!(edited, Some("c".into()));
+        assert_eq!(harness.waiting(cx), ["a"]);
+        assert_eq!(harness.command(), None);
     }
 }

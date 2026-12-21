@@ -2,13 +2,17 @@
 
 use std::path::{Path, PathBuf};
 
-use domain::state::{self, Owner, RightTab, Section};
+use domain::state::{self, Owner, RightTab, Section, SettingsPage};
 use futures::StreamExt as _;
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, Subscription, Task, Window, div,
+    SharedString, Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::{ActiveTheme as _, v_flex};
+use gpui_component::{
+    ActiveTheme as _, Selectable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex,
+};
 use ignore::gitignore::Gitignore;
 
 use super::Workspace;
@@ -42,16 +46,24 @@ impl Workspace {
                 Some(project.clone())
             }
             None => match self.state.layout.section {
-                Section::Projects => self.selected.clone(),
+                Section::Projects => self.state.layout.project.clone(),
                 Section::Bots => self.folder(&Owner::Bot(self.selected_bot.clone()?)),
             },
         }
     }
 
     pub(super) fn update_active_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let folder = self.active_folder();
+        let project = self.state.layout.project.clone();
         self.agents
-            .update(cx, |agents, cx| agents.set_project(folder.as_deref(), cx));
+            .update(cx, |agents, cx| agents.set_project(project.as_deref(), cx));
+        // The project's page goes with the project.
+        if project.is_none() && self.state.layout.settings_page == SettingsPage::Project {
+            self.state.layout.settings_page = SettingsPage::Notifications;
+            let page = SettingsPage::Notifications;
+            self.settings
+                .update(cx, |settings, cx| settings.show(page, cx));
+        }
+        let folder = self.active_folder();
         if self.watch.as_ref().map(|watch| &watch.folder) == folder.as_ref() {
             return;
         }
@@ -157,23 +169,55 @@ impl Workspace {
         let panels = self
             .active_folder()
             .and_then(|folder| self.project_panels.get(&folder));
-        let content = match (right_tab, panels) {
-            (RightTab::Agents, _) => Some(self.agents.clone().into_any_element()),
-            (RightTab::Git, Some(panels)) => Some(panels.git.clone().into_any_element()),
-            (RightTab::Files, Some(panels)) => Some(panels.files.clone().into_any_element()),
-            (RightTab::Git | RightTab::Files, None) => None,
+        let content = panels.map(|panels| match right_tab {
+            RightTab::Git => panels.git.clone().into_any_element(),
+            RightTab::Files => panels.files.clone().into_any_element(),
+        });
+        let theme = cx.theme();
+        let choice = |tab: RightTab, label: &'static str| {
+            let id = SharedString::from(format!("right-{label}"));
+            let selector = id.to_string();
+            div().debug_selector(move || selector).child(
+                Button::new(id)
+                    .xsmall()
+                    .label(label)
+                    .when(right_tab == tab, |button| button.selected(true))
+                    .when(right_tab != tab, |button| button.ghost())
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose_right(tab, cx))),
+            )
         };
+        // A card that floats over the window's background.
         v_flex()
             .debug_selector(|| "right-panel".into())
             .size_full()
-            .child(div().flex_1().min_h_0().children(content.or_else(|| {
-                let text = div()
-                    .p_3()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No active project");
-                Some(text.into_any_element())
-            })))
+            .p_2()
+            .child(
+                v_flex()
+                    .size_full()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded(px(10.))
+                    .bg(theme.sidebar)
+                    .shadow_lg()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .p_1p5()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(choice(RightTab::Git, "Git"))
+                            .child(choice(RightTab::Files, "Files")),
+                    )
+                    .child(div().flex_1().min_h_0().children(content.or_else(|| {
+                        let text = div()
+                            .p_3()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("No active project");
+                        Some(text.into_any_element())
+                    }))),
+            )
     }
 }
 

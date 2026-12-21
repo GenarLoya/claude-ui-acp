@@ -13,8 +13,16 @@ The user SHALL be able to create, edit and delete a bot with a name, a working f
 - **WHEN** the user creates a bot named "Release notes" with a folder and role prompt
 - **THEN** it appears in the Bots section with its name and a role excerpt, and is persisted
 
+#### Scenario: Default folder
+- **WHEN** the user creates a bot named "Release Notes" without choosing a folder
+- **THEN** its folder is `~/claude-ui/bots/release-notes`, follows the name while the user types it, and is created when the bot is saved
+
+#### Scenario: Chosen folder
+- **WHEN** the user types or browses to another folder
+- **THEN** that folder stays whatever the name becomes
+
 #### Scenario: Invalid folder
-- **WHEN** the user saves a bot whose folder does not exist
+- **WHEN** the user saves a bot whose chosen folder does not exist
 - **THEN** the save is refused with a message naming the folder
 
 #### Scenario: Delete a bot

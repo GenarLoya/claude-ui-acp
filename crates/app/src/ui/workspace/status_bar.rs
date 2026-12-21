@@ -126,26 +126,6 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, _, cx| this.refresh_usage(cx))),
                     ),
                 )
-                .when_some(self.notice.clone(), |bar, notice| {
-                    bar.right(
-                        div()
-                            .id("notice")
-                            .debug_selector(|| "notice".into())
-                            .max_w(px(480.))
-                            .truncate()
-                            .cursor_pointer()
-                            .text_color(cx.theme().danger)
-                            .tooltip({
-                                let notice = notice.clone();
-                                move |window, cx| Tooltip::new(notice.clone()).build(window, cx)
-                            })
-                            .child(notice)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.notice = None;
-                                cx.notify();
-                            })),
-                    )
-                })
                 .when(working > 0, |bar| bar.right(format!("{working} working")))
                 .when(needs_you > 0, |bar| {
                     let text = if needs_you == 1 {

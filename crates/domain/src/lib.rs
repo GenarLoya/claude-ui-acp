@@ -5,6 +5,7 @@ pub mod bot;
 pub mod chat;
 pub mod command;
 pub mod form;
+pub mod identicon;
 pub mod image;
 pub mod mention;
 pub mod options;

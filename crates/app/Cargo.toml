@@ -44,4 +44,5 @@ notify-rust = "4"
 
 [dev-dependencies]
 gpui = { version = "0.3", features = ["test-support"] }
+gpui-base = "1.0"
 tempfile = "3"

@@ -16,7 +16,7 @@ use futures::{
     future::BoxFuture,
 };
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point, size};
-use gpui_component::Root;
+use gpui_component::{Root, Theme};
 
 use super::*;
 use crate::{
@@ -25,12 +25,13 @@ use crate::{
         notifier::{Target, Toast},
     },
     claude::AcpClaude,
+    session::Phase,
 };
 
 const WIDTH: f32 = 1400.;
 
 /// What the bars of icons leave to the panels.
-const PANELS: f32 = WIDTH - 2. * rails::RAIL_WIDTH;
+const PANELS: f32 = WIDTH - rails::RAIL_WIDTH;
 
 /// A session that a test plays the adapter of.
 struct Opened {
@@ -264,8 +265,8 @@ impl<'a> Fixture<'a> {
             });
             let chats: Vec<_> = chats.collect();
             format!(
-                "{chats:?}\nnotice: {:?}\nusage: {:?}",
-                this.notice, this.usage
+                "{chats:?}\nnotices: {:?}\nusage: {:?}",
+                this.notices, this.usage
             )
         });
         panic!("{what} did not happen\n{state}");
@@ -400,12 +401,18 @@ fn toggling_a_panel_gives_its_space_to_the_center(cx: &mut TestAppContext) {
     let mut app = Fixture::new(cx);
     assert_eq!(app.width("sidebar"), Some(300.));
     assert_eq!(app.width("right-panel"), Some(380.));
-    assert_eq!(app.width("center"), Some(PANELS - 680.));
+    assert_eq!(app.width("center"), Some(PANELS - 300.));
     assert_eq!(app.width("status-bar"), Some(WIDTH));
+
+    // Git and files float over the center, inside its right edge.
+    let center = app.cx.debug_bounds("center").unwrap();
+    let right = app.cx.debug_bounds("right-panel").unwrap();
+    assert_eq!(right.right(), center.right());
+    assert!(right.top() > center.top(), "below the tab bar");
 
     app.keys(secondary!("b"));
     assert_eq!(app.width("sidebar"), None);
-    assert_eq!(app.width("center"), Some(PANELS - 380.));
+    assert_eq!(app.width("center"), Some(PANELS));
 
     app.keys(secondary!("alt-b"));
     assert_eq!(app.width("right-panel"), None);
@@ -414,7 +421,7 @@ fn toggling_a_panel_gives_its_space_to_the_center(cx: &mut TestAppContext) {
     app.keys(secondary!("b"));
     app.keys(secondary!("alt-b"));
     assert_eq!(app.width("sidebar"), Some(300.));
-    assert_eq!(app.width("center"), Some(PANELS - 680.));
+    assert_eq!(app.width("right-panel"), Some(380.));
 }
 
 #[gpui::test]
@@ -428,11 +435,13 @@ fn the_icons_at_the_edges_choose_and_hide_the_panels(cx: &mut TestAppContext) {
     app.click("left-Projects");
     assert!(app.shows("sidebar") && app.shows("add-project"));
 
-    app.click("right-Agents");
-    assert!(app.shows("agents"));
-    app.click("right-Agents");
-    assert!(!app.shows("right-panel"));
+    // The floating panel switches between its own tabs, and the button in
+    // the tab bar hides it.
     app.click("right-Files");
+    assert!(app.shows("right-panel"));
+    app.click("toggle-right");
+    assert!(!app.shows("right-panel"));
+    app.click("toggle-right");
     assert!(app.shows("right-panel"));
 
     let layout = app.saved().layout;
@@ -467,7 +476,7 @@ fn dragging_a_divider_resizes_and_records_the_width(cx: &mut TestAppContext) {
     app.settle();
 
     assert_eq!(app.width("sidebar"), Some(400.));
-    assert_eq!(app.width("center"), Some(PANELS - 780.));
+    assert_eq!(app.width("center"), Some(PANELS - 400.));
     let layout = app.saved().layout;
     assert_eq!((layout.left_width, layout.right_width), (400., 380.));
 }
@@ -593,6 +602,26 @@ fn a_session_tab_shows_its_state(cx: &mut TestAppContext) {
     app.keys(secondary!("w"));
     app.keys(secondary!("w"));
     assert!(app.state().layout.tabs.is_empty());
+}
+
+#[gpui::test]
+fn the_chat_centers_in_the_space_left_of_the_right_panel(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    app.add_project("app");
+    app.click("new-session-app");
+    let middle = |app: &mut Fixture| {
+        let input = app.cx.debug_bounds("input-bar").unwrap();
+        input.left() + input.size.width / 2.
+    };
+    let center = app.cx.debug_bounds("center").unwrap();
+    let right = app.cx.debug_bounds("right-panel").unwrap();
+    assert_eq!(
+        middle(&mut app),
+        center.left() + (right.left() - center.left()) / 2.
+    );
+
+    app.keys(secondary!("alt-b"));
+    assert_eq!(middle(&mut app), center.left() + center.size.width / 2.);
 }
 
 #[gpui::test]
@@ -736,11 +765,80 @@ fn the_right_panel_follows_the_focused_tab(cx: &mut TestAppContext) {
     app.click("right-Files");
     app.wait_for("two.txt", |app| app.shows("tree-two.txt"));
     assert!(!app.shows("tree-one.txt"));
-    app.click("tab-0");
+    // Each project has its own tabs: the other one's chat is not there.
+    assert!(!app.shows("tab-1"));
+    app.click("project-one");
     app.wait_for("one.txt", |app| app.shows("tree-one.txt"));
     assert!(!app.shows("tree-two.txt"));
+    assert_eq!(app.state().layout.tabs.len(), 1);
     app.click("right-Git");
     assert!(app.shows("not-a-repository"));
+}
+
+#[gpui::test]
+fn a_chat_of_another_project_shows_that_projects_tabs(cx: &mut TestAppContext) {
+    let claude = FakeClaude {
+        past: vec![past("p1", "One")],
+        ..Default::default()
+    };
+    let mut app = Fixture::with(folder(), claude, |_, _| {}, cx);
+    let one = app.add_project("one");
+    app.click("session-p1");
+    let other = app.add_project("other");
+    app.click("new-session-other");
+    let layout = &app.state().layout;
+    assert_eq!(layout.project.as_ref(), Some(&other));
+    assert_eq!(layout.tabs.len(), 1);
+
+    // Opening a chat of the first project brings back its tabs. The fake lists
+    // the past chats in every project, so the other one folds away first.
+    app.click("project-other");
+    app.click("session-p1");
+    let layout = &app.state().layout;
+    assert_eq!(layout.project.as_ref(), Some(&one));
+    assert!(
+        matches!(&layout.tabs[..], [state::Tab::Chat { session_id, .. }] if session_id == "p1")
+    );
+    assert_eq!(app.saved().layout.project, Some(one));
+}
+
+#[gpui::test]
+fn a_new_bot_gets_a_name_and_a_picture_of_it(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    app.click("left-Bots");
+    app.click("add-bot");
+    // Enter in the role adds a line, so the folder comes last.
+    app.fill("Role", "Help");
+    let folder = app.folder.path().to_owned();
+    app.fill("Folder", folder.to_str().unwrap());
+    app.keys("enter");
+
+    let name = app.saved().bots[0].name.clone();
+    assert_eq!(name.split(' ').count(), 2, "{name}");
+    assert!(app.shows("identicon"));
+}
+
+#[gpui::test]
+fn a_new_bot_gets_a_folder_after_its_name(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    let bots = app.folder.path().join("home/claude-ui/bots");
+    app.click("left-Bots");
+    app.click("add-bot");
+    // Enter in the role adds a line, so the role comes first.
+    app.fill("Role", "Help");
+    app.fill("Name", "Release Notes");
+    app.keys("enter");
+    assert_eq!(app.saved().bots[0].folder, bots.join("release-notes"));
+    assert!(bots.join("release-notes").is_dir(), "the folder is made");
+
+    // A folder that the user picks stays, whatever the name.
+    app.click("add-bot");
+    let chosen = app.folder.path().to_owned();
+    app.fill("Role", "Help");
+    app.fill("Folder", chosen.to_str().unwrap());
+    app.fill("Name", "Other");
+    app.keys("enter");
+    assert_eq!(app.saved().bots[1].folder, chosen);
 }
 
 #[gpui::test]
@@ -1127,9 +1225,15 @@ fn files_are_edited_saved_and_kept_from_conflicts(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn subagents_are_listed_created_and_deleted(cx: &mut TestAppContext) {
-    let mut app = Fixture::new(cx);
+    let folder = folder();
+    let user = folder.path().join("home/.claude/agents");
+    fs::create_dir_all(&user).unwrap();
+    let mut app = Fixture::with(folder, FakeClaude::default(), |_, _| {}, cx);
     let project = app.add_project("app");
-    app.click("right-Agents");
+    // The project's subagents are among its settings.
+    app.click("settings");
+    app.click("settings-Project");
+    assert!(app.shows("project-agents"));
     app.click("new-agent-Project");
     app.fill("Name", "reviewer");
     app.fill("Description", "After edits");
@@ -1157,17 +1261,15 @@ fn subagents_are_listed_created_and_deleted(cx: &mut TestAppContext) {
         matches!(&app.state().layout.tabs[..], [Tab::File { path, .. }] if path.ends_with("broken.md"))
     );
 
-    let user = app.folder.path().join("home/.claude/agents");
-    fs::create_dir_all(&user).unwrap();
     fs::write(
         user.join("mine.md"),
         "---\nname: mine\ndescription: d\n---\n",
     )
     .unwrap();
-    app.update(|this, _, cx| {
-        let home = this.services.home.clone();
-        this.agents = cx.new(|cx| AgentsPanel::new(home.as_deref(), cx));
-    });
+    // The user's are a page of their own.
+    app.click("settings");
+    app.click("settings-Subagents");
+    assert!(app.shows("user-agents") && !app.shows("agent-Project-broken"));
     app.wait_for("the user's subagent", |app| app.shows("agent-User-mine"));
 }
 
@@ -1234,7 +1336,7 @@ fn works_with_real_claude(cx: &mut TestAppContext) {
     app.add_project("app");
     app.click("new-session-app");
     let limit = Duration::from_secs(60);
-    app.wait_up_to(limit, "opening", |app| !app.shows("activity"));
+    app.wait_up_to(limit, "opening", |app| app.opened_all());
 
     // Claude edits a file that is open with unsaved changes.
     let file = project.join("a.txt");
@@ -1334,7 +1436,7 @@ fn works_with_real_claude(cx: &mut TestAppContext) {
     eprintln!("title: {title}");
     app.click(&row);
     app.wait_up_to(limit, "the history", |app| app.shows("entry-0"));
-    app.wait_up_to(limit, "opening", |app| !app.shows("activity"));
+    app.wait_up_to(limit, "opening", |app| app.opened_all());
     let entries = app.update(|this, _, cx| this.chats[0].session.read(cx).chat().entries().len());
     assert!(entries > 4, "{entries}");
     assert!(app.toasts().is_empty());
@@ -1421,7 +1523,8 @@ fn deletes_a_subagent_and_an_untracked_file(cx: &mut TestAppContext) {
     app.wait_for("discarding", |app| app.shows("Changes-0"));
     assert!(!path.join("new.txt").exists());
 
-    app.click("right-Agents");
+    app.click("settings");
+    app.click("settings-Project");
     app.wait_for("the subagent", |app| app.shows("agent-Project-mine"));
     app.click("delete-agent-Project-mine");
     assert!(agent.exists(), "it asks first");
@@ -1474,6 +1577,7 @@ impl Fixture<'_> {
 const RENAME: usize = 0;
 const FORK: usize = 1;
 const DELETE: usize = 2;
+const ARCHIVE: usize = 3;
 
 #[gpui::test]
 fn renames_past_and_open_sessions(cx: &mut TestAppContext) {
@@ -1500,7 +1604,10 @@ fn renames_past_and_open_sessions(cx: &mut TestAppContext) {
     app.fill("Title", "Never");
     app.keys("enter");
     assert_eq!(app.title(&owner, "p1"), "Newer");
-    assert!(app.shows("notice"));
+    // The problem shows as a toast, not in the status bar.
+    let notice = app.cx.debug_bounds("notice").unwrap();
+    let bar = app.cx.debug_bounds("status-bar").unwrap();
+    assert!(notice.bottom() < bar.top());
 
     // An open session renames itself, and keeps its title once closed.
     app.click("session-p1");
@@ -1559,6 +1666,31 @@ fn deletes_sessions_after_asking(cx: &mut TestAppContext) {
     app.session_menu("p1", DELETE);
     app.keys("enter");
     assert!(!app.shows("session-p1"));
+}
+
+#[gpui::test]
+fn archives_and_unarchives_project_sessions(cx: &mut TestAppContext) {
+    let claude = FakeClaude {
+        past: vec![past("p1", "One"), past("p2", "Two")],
+        ..Default::default()
+    };
+    let mut app = Fixture::with(folder(), claude, |_, _| {}, cx);
+    app.add_project("app");
+    app.click("session-p1");
+    assert_eq!(app.state().layout.tabs.len(), 1);
+
+    // Archiving hides the chat, closes its tab and is stored.
+    app.session_menu("p1", ARCHIVE);
+    assert!(!app.shows("session-p1") && app.shows("session-p2"));
+    assert!(app.state().layout.tabs.is_empty());
+    assert_eq!(app.saved().projects[0].archived, ["p1"]);
+    assert!(app.claude.managed.borrow().is_empty(), "the history stays");
+
+    app.click("archived-app");
+    assert!(app.shows("session-p1"));
+    app.session_menu("p1", ARCHIVE);
+    assert!(app.saved().projects[0].archived.is_empty());
+    assert!(app.shows("session-p1") && !app.shows("archived-app"));
 }
 
 #[gpui::test]
@@ -1711,7 +1843,15 @@ impl<'a> Fixture<'a> {
     }
 
     fn wait_open(&mut self) {
-        self.wait_up_to(MINUTE, "opening", |app| !app.shows("activity"));
+        self.wait_up_to(MINUTE, "opening", |app| app.opened_all());
+    }
+
+    /// No session is still starting.
+    fn opened_all(&mut self) -> bool {
+        self.update(|this, _, cx| {
+            let opening = |chat: &OpenChat| *chat.session.read(cx).phase() == Phase::Opening;
+            !this.chats.iter().any(opening)
+        })
     }
 
     fn entries(&mut self) -> usize {
@@ -1938,6 +2078,29 @@ fn each_section_shows_what_it_had_open(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_appearance_changes_at_once_and_is_kept(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    app.click("settings");
+    app.click("settings-Appearance");
+    app.click("theme-Light");
+    let mode = |app: &mut Fixture| app.cx.update(|_, cx| Theme::global(cx).mode);
+    assert!(!mode(&mut app).is_dark(), "it applies at once");
+    assert_eq!(app.saved().settings.appearance.theme, ThemeChoice::Light);
+
+    // The size of the code: the list, then the size two below the current.
+    app.click("mono-font-size");
+    app.keys("up");
+    app.keys("up");
+    app.keys("enter");
+    assert_eq!(app.saved().settings.appearance.mono_font_size, 11.);
+    let size = app.cx.update(|_, cx| Theme::global(cx).mono_font_size);
+    assert_eq!(size, px(11.));
+
+    app.click("theme-Dark");
+    assert!(mode(&mut app).is_dark());
+}
+
+#[gpui::test]
 fn the_settings_take_the_place_of_the_tabs(cx: &mut TestAppContext) {
     let mut app = Fixture::new(cx);
     let project = app.add_project("app");
@@ -1968,10 +2131,10 @@ fn the_settings_take_the_place_of_the_tabs(cx: &mut TestAppContext) {
 
     // The page is still there, and nothing of a project shows next to it.
     let right = app.width("right-panel");
-    assert!(right.is_some() && app.shows("right-rail"));
+    assert!(right.is_some());
     app.click("settings");
     assert!(app.shows("field-Adapter"));
-    assert!(!app.shows("right-panel") && !app.shows("right-rail"));
+    assert!(!app.shows("right-panel") && !app.shows("toggle-right"));
     app.keys(secondary!("alt-b"));
 
     // A file opens in the section from before, with the panel as it was.

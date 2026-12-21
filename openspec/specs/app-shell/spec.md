@@ -2,30 +2,38 @@
 
 ## Purpose
 
-Defines the main window: bars of icons at both edges, a left sidebar for bots and projects, a tabbed center area, a right panel for Git, files and subagents, and a status bar. Layout and open tabs persist across restarts.
+Defines the main window: a bar of icons at the left edge, a left sidebar for bots and projects, a tabbed center area, a floating right panel for Git and files, and a status bar. Layout and open tabs persist across restarts.
 
 ## Requirements
 
 ### Requirement: Workspace layout
-The app SHALL show a single main window with, from left to right: a bar of icons, a left sidebar, a center tab area, a right panel and another bar of icons. A status bar SHALL span the full width below them.
+The app SHALL show a single main window with, from left to right: a bar of icons, a left sidebar and a center tab area, with a right panel floating inside the center area. A status bar SHALL span the full width below them.
 
-The left icons SHALL be Bots and Projects, with Settings at the bottom. The right icons SHALL be Git, Files and Subagents. Each side panel SHALL show one section at a time.
+The icons SHALL be Bots and Projects, with Settings at the bottom. The right panel SHALL float as a card over the right edge of the center area, below its tab bar, and SHALL switch between Git and Files with tabs of its own. A button at the end of the tab bar SHALL show and hide it. Each side panel SHALL show one section at a time.
 
 #### Scenario: First launch
 - **WHEN** the user launches the app with no saved state
-- **THEN** the window shows both bars of icons, the empty Projects section, an empty center area with a prompt to add a project, the right panel, and the status bar
+- **THEN** the window shows the bar of icons, the empty Projects section, an empty center area with a prompt to add a project, the right panel, and the status bar
 
 #### Scenario: Choose a section
 - **WHEN** the user clicks an icon whose section is not showing
 - **THEN** its side panel shows that section, and opens if it was hidden
 
 #### Scenario: Hide a panel from its icon
-- **WHEN** the user clicks the icon of the section that is showing
-- **THEN** its side panel hides
+- **WHEN** the user clicks the icon of the section that is showing, or the right panel's button in the tab bar
+- **THEN** that side panel hides
+
+#### Scenario: Switch the right panel
+- **WHEN** the user picks Git or Files at the top of the right panel
+- **THEN** the panel shows it, and stays open
 
 #### Scenario: Toggle side panels
-- **WHEN** the user toggles the left sidebar or the right panel
-- **THEN** that panel hides or shows and the center area resizes to fill the space
+- **WHEN** the user toggles the left sidebar
+- **THEN** it hides or shows and the center area resizes to fill the space
+
+#### Scenario: Toggle the right panel
+- **WHEN** the user toggles the right panel
+- **THEN** it hides or shows over the center area, which keeps its width, and the open tab, such as a chat, fits and centers in the space left of the panel
 
 ### Requirement: Tabs of each section
 The Bots and Projects sections SHALL each have their own tabs, active tab and selected bot or project. Choosing one of these sections SHALL show the center area and the right panel as they were in it.
@@ -57,6 +65,17 @@ The Settings icon SHALL show the settings like a section: the sidebar lists thei
 - **WHEN** the user opens a file with quick open while the settings show
 - **THEN** the section from before shows, with the file in a tab
 
+### Requirement: Appearance
+The Appearance page of the settings SHALL let the user choose the theme (System, Light or Dark), the font of the interface and of code from the installed fonts, and their sizes. Each choice SHALL apply to the whole window at once and SHALL be kept across restarts. "Default" SHALL leave the interface in the system's font and code in the font that the app brings. A System theme SHALL follow the system when it turns light or dark.
+
+#### Scenario: Choose a light theme
+- **WHEN** the user picks Light on the Appearance page
+- **THEN** the window turns light at once, and is light after a restart
+
+#### Scenario: Choose the size of code
+- **WHEN** the user picks 11 as the size of the code font
+- **THEN** code shows at that size at once
+
 ### Requirement: Center tabs
 The center area SHALL host tabs of two kinds, agent chats and files, which the user can activate, reorder and close.
 
@@ -74,3 +93,10 @@ The app SHALL save projects, bots, panel visibility, sections and sizes, and the
 #### Scenario: Missing file on restore
 - **WHEN** a file that was open in a tab no longer exists at launch
 - **THEN** that tab is dropped and the other tabs restore normally
+
+### Requirement: Problem toasts
+The app SHALL show the problems of the window, such as a failed save or rename, as error toasts that stay until the user closes them. The same problem again SHALL replace its toast instead of stacking another.
+
+#### Scenario: A problem happens
+- **WHEN** renaming a session fails
+- **THEN** an error toast with the reason appears, and the status bar does not show it

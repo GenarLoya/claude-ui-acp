@@ -1,4 +1,4 @@
-//! The Agents tab of the right panel: the subagents that Claude can launch.
+//! The subagents that Claude can launch, in the user's or a project's settings.
 
 use std::{
     fs,
@@ -51,6 +51,7 @@ fn agents_folder(root: &Path) -> PathBuf {
 }
 
 impl AgentsPanel {
+    /// The user's subagents, in `home`; a project's come with [`Self::set_project`].
     pub fn new(home: Option<&Path>, cx: &mut Context<Self>) -> Self {
         Self {
             user: home.map(|home| scope("User", home, cx)),
@@ -301,12 +302,9 @@ fn scope(title: &'static str, root: &Path, cx: &mut Context<AgentsPanel>) -> Sco
 
 impl Render for AgentsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A settings page, which scrolls.
         v_flex()
-            .id("agents")
             .debug_selector(|| "agents".into())
-            .size_full()
-            .overflow_y_scroll()
-            .p_3()
             .gap_4()
             .children(
                 self.project

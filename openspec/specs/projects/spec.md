@@ -38,3 +38,18 @@ The project of the focused tab SHALL be the active project. The Git panel and th
 #### Scenario: Folder missing
 - **WHEN** a project's folder no longer exists
 - **THEN** the project shows a missing-folder warning and offers to remove it
+
+### Requirement: Tabs of each project
+Each project SHALL have its own tabs, kept apart from those of the other projects and the bots. Opening a chat, file or diff of a project SHALL show that project's tabs and add the tab there. The project that shows SHALL be remembered across restarts.
+
+#### Scenario: Open a chat of another project
+- **WHEN** the tabs of one project show and the user opens a chat of another project
+- **THEN** the tabs of the other project show, as they were, with the chat active
+
+#### Scenario: Select a project
+- **WHEN** the user clicks a project in the sidebar
+- **THEN** its tabs show
+
+#### Scenario: Older saved tabs
+- **WHEN** the app starts with tabs saved by a version that kept the tabs of all projects together
+- **THEN** each tab goes to the tabs of its project

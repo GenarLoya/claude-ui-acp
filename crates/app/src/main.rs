@@ -2,11 +2,12 @@ use std::rc::Rc;
 
 use domain::state::{AppState, StateError};
 use gpui::{AppContext as _, SharedString, TitlebarOptions, WindowOptions};
-use gpui_component::{Root, Theme, ThemeMode};
+use gpui_component::Root;
 
 use claude_ui::{
     adapters::notifier::DesktopNotifier,
-    assets::Assets,
+    appearance,
+    assets::{self, Assets},
     claude::AcpClaude,
     ui::workspace::{self, Services, Workspace},
 };
@@ -27,7 +28,8 @@ fn main() {
         .with_assets(Assets)
         .run(move |cx| {
             gpui_component::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
+            assets::use_mono_font(cx);
+            appearance::apply(&state.settings.appearance, cx);
             workspace::bind_keys(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

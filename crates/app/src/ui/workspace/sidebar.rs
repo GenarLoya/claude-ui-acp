@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use domain::{
     attention::Unseen,
     chat::SessionState,
+    identicon::Identicon,
     state::{self, Bot, Layout, LeftTab, Owner, Project, Section, SettingsPage},
 };
 use gpui::{
@@ -25,7 +26,12 @@ use gpui_component::{
 use super::Workspace;
 use crate::ui::settings_view::title;
 
-const PAGES: [SettingsPage; 2] = [SettingsPage::Notifications, SettingsPage::ClaudeCode];
+const PAGES: [SettingsPage; 4] = [
+    SettingsPage::Appearance,
+    SettingsPage::Notifications,
+    SettingsPage::ClaudeCode,
+    SettingsPage::Subagents,
+];
 
 /// A longer list of sessions is cut short until the user asks for all.
 const MAX_SESSIONS: usize = 6;
@@ -348,9 +354,14 @@ impl Workspace {
     fn render_project(&self, project: &Project, cx: &Context<Self>) -> impl IntoElement {
         let owner = Owner::Project(project.path.clone());
         let name = project.name();
-        let rows = self.session_rows(&owner, cx);
+        let (archived, rows): (Vec<_>, Vec<_>) = self
+            .session_rows(&owner, cx)
+            .into_iter()
+            .partition(|row| project.is_archived(&row.id));
         let needs_you = rows.iter().any(|row| row.state == SessionState::NeedsYou);
         let missing = self.missing_folders.contains(&project.path);
+        let show_archived = self.archived_shown.contains(&project.path);
+        let (archived_count, archived_path) = (archived.len(), project.path.clone());
         let open = !self.collapsed.contains(&owner);
         let selected = self.active_folder().as_ref() == Some(&project.path);
         let muted_color = cx.theme().muted_foreground;
@@ -358,12 +369,20 @@ impl Workspace {
         let (this, menu_project) = (cx.weak_entity(), project.clone());
         let (clicked, started, removed) = (owner.clone(), owner.clone(), project.clone());
         let path = project.path.clone();
-        let [project_id, sign_id, new_id, warning_id, remove_id] = [
+        let [
+            project_id,
+            sign_id,
+            new_id,
+            warning_id,
+            remove_id,
+            archived_id,
+        ] = [
             "project",
             "project-needs-you",
             "new-session",
             "missing",
             "remove-missing",
+            "archived",
         ]
         .map(|part| format!("{part}-{name}"));
         let chevron = if open {
@@ -416,9 +435,8 @@ impl Workspace {
                             this.collapsed.insert(clicked.clone());
                         }
                         if let Owner::Project(path) = &clicked {
-                            this.selected = Some(path.clone());
+                            this.show_project(path.clone(), window, cx);
                         }
-                        this.update_active_project(window, cx);
                         cx.notify();
                     }))
                     .context_menu(move |menu, _, _| {
@@ -468,14 +486,44 @@ impl Workspace {
             .when(open, |item| {
                 item.child(self.render_sessions(&owner, rows, cx))
             })
+            .when(open && archived_count > 0, |item| {
+                let label = if show_archived {
+                    "Hide archived chats".into()
+                } else {
+                    format!("Archived chats ({archived_count})")
+                };
+                item.child(
+                    h_flex().pl_4().debug_selector(move || archived_id).child(
+                        Button::new(SharedString::from(format!(
+                            "archived-{}",
+                            project.path.display()
+                        )))
+                        .link()
+                        .xsmall()
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.archived_shown.remove(&archived_path) {
+                                this.archived_shown.insert(archived_path.clone());
+                            }
+                            cx.notify();
+                        })),
+                    ),
+                )
+            })
+            .when(open && show_archived, |item| {
+                item.child(self.render_sessions(&owner, archived, cx))
+            })
     }
 
-    fn render_avatar(&self, bot: &Bot, cx: &Context<Self>) -> impl IntoElement {
-        let avatar = bot.avatar.as_deref().unwrap_or_default();
+    fn render_avatar(&self, bot: &Bot, cx: &Context<Self>) -> AnyElement {
+        let avatar = bot.avatar.as_deref().unwrap_or_default().trim();
         let color = color(avatar);
-        let text = match color {
-            None if !avatar.is_empty() => avatar.chars().take(2).collect(),
-            _ => bot.name.chars().take(1).collect::<String>().to_uppercase(),
+        if avatar.is_empty() {
+            return render_identicon(&Identicon::of(&bot.name), cx).into_any_element();
+        }
+        let text: String = match color {
+            None => avatar.chars().take(2).collect(),
+            Some(_) => bot.name.chars().take(1).collect::<String>().to_uppercase(),
         };
         h_flex()
             .flex_none()
@@ -485,6 +533,7 @@ impl Workspace {
             .bg(color.unwrap_or(cx.theme().muted))
             .when(color.is_some(), |avatar| avatar.text_color(gpui::white()))
             .child(text)
+            .into_any_element()
     }
 
     fn render_bot(&self, bot: &Bot, cx: &Context<Self>) -> impl IntoElement {
@@ -628,10 +677,15 @@ impl Workspace {
 
     fn render_settings_page(&self, page: SettingsPage, cx: &Context<Self>) -> impl IntoElement {
         let name = title(page);
+        // The project's page is named after the project.
+        let label = match (page, &self.state.layout.project) {
+            (SettingsPage::Project, Some(path)) => self.owner_name(&Owner::Project(path.clone())),
+            _ => name.into(),
+        };
         self.row(self.state.layout.settings_page == page, cx)
             .id(name)
             .debug_selector(move || format!("settings-{name}"))
-            .child(name)
+            .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.state.layout.settings_page = page;
                 this.settings
@@ -710,7 +764,15 @@ impl Workspace {
             LeftTab::Settings => v_flex()
                 .gap_1()
                 .child(self.section("Settings", gpui_kit_assets::IconName::Settings, cx))
-                .children(PAGES.map(|page| self.render_settings_page(page, cx))),
+                .children(PAGES.map(|page| self.render_settings_page(page, cx)))
+                .when(self.state.layout.project.is_some(), |list| {
+                    list.child(self.section(
+                        "Project",
+                        gpui_kit_assets::IconName::FolderBookmark,
+                        cx,
+                    ))
+                    .child(self.render_settings_page(SettingsPage::Project, cx))
+                }),
         };
         v_flex()
             .id("sidebar")
@@ -721,6 +783,24 @@ impl Workspace {
             .bg(cx.theme().sidebar)
             .child(section)
     }
+}
+
+/// Draws `picture` as GitHub does: filled cells on a light square.
+fn render_identicon(picture: &Identicon, cx: &App) -> impl IntoElement {
+    let fill = gpui::hsla(picture.hue / 360., 0.55, 0.5, 1.);
+    v_flex()
+        .debug_selector(|| "identicon".into())
+        .flex_none()
+        .size(px(28.))
+        .p(px(4.))
+        .rounded(cx.theme().radius)
+        .bg(gpui::hsla(0., 0., 0.94, 1.))
+        .children(picture.cells.iter().map(|row| {
+            h_flex().children(
+                row.iter()
+                    .map(|filled| div().size(px(4.)).when(*filled, |cell| cell.bg(fill))),
+            )
+        }))
 }
 
 #[cfg(test)]

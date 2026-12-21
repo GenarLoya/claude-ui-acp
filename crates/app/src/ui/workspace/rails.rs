@@ -1,4 +1,4 @@
-//! The bars of icons at both edges, which choose what the side panels show.
+//! The bar of icons at the left edge, which chooses what the sidebar shows.
 
 use domain::{
     chat::SessionState,
@@ -81,10 +81,8 @@ impl Workspace {
         }
     }
 
-    fn choose_right(&mut self, tab: RightTab, cx: &mut Context<Self>) {
-        let layout = &mut self.state.layout;
-        layout.right_visible = !layout.right_visible || layout.right_tab != tab;
-        layout.right_tab = tab;
+    pub(super) fn choose_right(&mut self, tab: RightTab, cx: &mut Context<Self>) {
+        self.state.layout.right_tab = tab;
         self.save(cx);
     }
 
@@ -141,36 +139,6 @@ impl Workspace {
                 "Settings",
                 LeftTab::Settings,
                 false,
-            ))
-    }
-
-    pub(super) fn render_right_rail(&self, cx: &Context<Self>) -> impl IntoElement {
-        let layout = &self.state.layout;
-        let button = |id, icon, tooltip, tab: RightTab| {
-            let selected = layout.right_visible && layout.right_tab == tab;
-            let choose = cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_right(tab, cx));
-            rail_button(id, icon, tooltip, selected, false, choose, cx)
-        };
-        self.rail(cx)
-            .debug_selector(|| "right-rail".into())
-            .border_l_1()
-            .child(button(
-                "right-Git",
-                IconName::GitMerge,
-                "Git",
-                RightTab::Git,
-            ))
-            .child(button(
-                "right-Files",
-                IconName::Folder,
-                "Files",
-                RightTab::Files,
-            ))
-            .child(button(
-                "right-Agents",
-                IconName::Cpu,
-                "Subagents",
-                RightTab::Agents,
             ))
     }
 }

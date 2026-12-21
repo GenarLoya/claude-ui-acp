@@ -277,6 +277,41 @@ pub fn commit(root: &Path, message: &str) -> Result<(), String> {
     .map(drop)
 }
 
+/// The local branches of the repository of `folder`, and the one checked out.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Branches {
+    /// `None` when HEAD is detached.
+    pub current: Option<String>,
+    pub all: Vec<String>,
+}
+
+/// `None` when `folder` is not in a repository.
+pub fn branches(folder: &Path) -> Result<Option<Branches>, String> {
+    let current = match run(git(folder).args(["branch", "--show-current"]), None) {
+        Ok(current) => String::from_utf8_lossy(&current).trim().to_owned(),
+        Err(error) if error.contains("not a git repository") => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let all = run(
+        git(folder).args(["branch", "--format=%(refname:short)"]),
+        None,
+    )?;
+    Ok(Some(Branches {
+        current: Some(current).filter(|current| !current.is_empty()),
+        all: String::from_utf8_lossy(&all)
+            .lines()
+            .map(str::trim)
+            .filter(|branch| !branch.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    }))
+}
+
+/// Checks out `branch`; git refuses when changes would be lost.
+pub fn switch(folder: &Path, branch: &str) -> Result<(), String> {
+    run(git(folder).args(["switch", "--quiet", branch]), None).map(drop)
+}
+
 /// The patch of one file: staged, or in the working tree against the index.
 pub fn diff(folder: &Path, path: &Path, staged: bool) -> Result<String, String> {
     let Some(status) = status(folder)? else {
@@ -358,6 +393,25 @@ mod tests {
             self.git(&["add", "."]);
             commit(self.path(), "all").unwrap();
         }
+    }
+
+    #[test]
+    fn lists_and_switches_branches() {
+        let repo = Repo::new();
+        repo.write("a.txt", "a");
+        repo.commit_all();
+        repo.git(&["branch", "feature"]);
+        let listed = branches(repo.path()).unwrap().unwrap();
+        assert_eq!(listed.current.as_deref(), Some("main"));
+        assert_eq!(listed.all, ["feature", "main"]);
+
+        switch(repo.path(), "feature").unwrap();
+        let listed = branches(repo.path()).unwrap().unwrap();
+        assert_eq!(listed.current.as_deref(), Some("feature"));
+        assert!(switch(repo.path(), "missing").is_err());
+
+        let outside = tempfile::tempdir().unwrap();
+        assert_eq!(branches(outside.path()).unwrap(), None);
     }
 
     type Row<'a> = (&'a str, ChangeKind, Option<usize>, Option<usize>);

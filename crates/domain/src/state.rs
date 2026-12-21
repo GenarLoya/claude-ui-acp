@@ -44,6 +44,9 @@ pub struct Project {
     pub path: PathBuf,
     #[serde(default)]
     pub muted: bool,
+    /// Sessions that the sidebar shows only on request.
+    #[serde(default)]
+    pub archived: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -85,6 +88,7 @@ pub struct Settings {
     pub notify_needs_you: bool,
     pub notify_done: bool,
     pub notify_failed: bool,
+    pub appearance: Appearance,
 }
 
 impl Default for Settings {
@@ -94,8 +98,43 @@ impl Default for Settings {
             notify_needs_you: true,
             notify_done: true,
             notify_failed: true,
+            appearance: Appearance::default(),
         }
     }
+}
+
+/// How the app looks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    pub theme: ThemeChoice,
+    /// The font of the interface; `None` is the system's.
+    pub font: Option<String>,
+    pub font_size: f32,
+    /// The font of code; `None` is the one the app brings.
+    pub mono_font: Option<String>,
+    pub mono_font_size: f32,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::Dark,
+            font: None,
+            font_size: 16.,
+            mono_font: None,
+            mono_font_size: 13.,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeChoice {
+    /// Light or dark, as the system is.
+    System,
+    Light,
+    Dark,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -109,14 +148,35 @@ pub struct Layout {
     pub left_tab: LeftTab,
     pub settings_page: SettingsPage,
     pub right_tab: RightTab,
-    /// Whose tabs are in `tabs`. Each section has its own.
     pub section: Section,
+    /// The project that shows in the Projects section.
+    pub project: Option<PathBuf>,
+    /// The tabs of the space that shows; see [`Layout::space`].
     pub tabs: Vec<Tab>,
     /// Index into `tabs`.
     pub active_tab: Option<usize>,
-    /// The tabs of the other section, and its active one.
-    pub hidden_tabs: Vec<Tab>,
-    pub hidden_active_tab: Option<usize>,
+    /// The tabs of the other spaces.
+    pub hidden: Vec<HiddenTabs>,
+    /// Older versions kept the tabs of the other section here.
+    #[serde(rename = "hidden_tabs", skip_serializing)]
+    legacy_tabs: Vec<Tab>,
+    #[serde(rename = "hidden_active_tab", skip_serializing)]
+    legacy_active_tab: Option<usize>,
+}
+
+/// Whose tabs show together: the bots, or one project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "path", rename_all = "snake_case")]
+pub enum Space {
+    Bots,
+    Project(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HiddenTabs {
+    pub space: Space,
+    pub tabs: Vec<Tab>,
+    pub active_tab: Option<usize>,
 }
 
 /// What the center shows.
@@ -138,10 +198,12 @@ impl Default for Layout {
             settings_page: SettingsPage::Notifications,
             right_tab: RightTab::Git,
             section: Section::Projects,
+            project: None,
             tabs: Vec::new(),
             active_tab: None,
-            hidden_tabs: Vec::new(),
-            hidden_active_tab: None,
+            hidden: Vec::new(),
+            legacy_tabs: Vec::new(),
+            legacy_active_tab: None,
         }
     }
 }
@@ -160,16 +222,22 @@ pub enum LeftTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingsPage {
+    Appearance,
     Notifications,
     ClaudeCode,
+    /// The user's own subagents.
+    Subagents,
+    /// The settings of the project that shows; see [`Layout::project`].
+    Project,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RightTab {
+    /// Older versions also had the subagents here; they moved to the settings.
+    #[serde(alias = "agents")]
     Git,
     Files,
-    Agents,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +264,25 @@ pub enum Tab {
 const UNSTARTED: &str = "new-";
 
 impl Tab {
+    /// The space that the tab goes in. A file or a diff opened in the Bots
+    /// section stays there, as bots work in folders too.
+    pub fn space(&self, section: Section) -> Space {
+        match self {
+            Self::Chat {
+                owner: Owner::Bot(_),
+                ..
+            } => Space::Bots,
+            Self::Chat {
+                owner: Owner::Project(path),
+                ..
+            } => Space::Project(path.clone()),
+            Self::File { .. } | Self::Diff { .. } if section == Section::Bots => Space::Bots,
+            Self::File { project, .. } | Self::Diff { project, .. } => {
+                Space::Project(project.clone())
+            }
+        }
+    }
+
     /// The section that a chat belongs to. Files and diffs go with any.
     pub fn section(&self) -> Option<Section> {
         match self {
@@ -213,61 +300,142 @@ impl Tab {
 }
 
 impl Layout {
-    /// Brings back the tabs of `section`, as they were.
-    pub fn show(&mut self, section: Section) {
-        if self.section != section {
-            self.swap();
+    /// The space whose tabs show; none in the Projects section without a project.
+    pub fn space(&self) -> Option<Space> {
+        match self.section {
+            Section::Bots => Some(Space::Bots),
+            Section::Projects => self.project.clone().map(Space::Project),
         }
     }
 
-    fn swap(&mut self) {
-        self.section = match self.section {
+    /// Brings back the tabs of `section`, as they were.
+    pub fn show(&mut self, section: Section) {
+        match (section, self.project.clone()) {
+            (Section::Bots, _) => self.show_space(Space::Bots),
+            (Section::Projects, Some(project)) => self.show_space(Space::Project(project)),
+            (Section::Projects, None) => {
+                self.hide_tabs();
+                self.section = Section::Projects;
+            }
+        }
+    }
+
+    /// Brings back the tabs of `space`, as they were.
+    pub fn show_space(&mut self, space: Space) {
+        if self.space() == Some(space.clone()) {
+            return;
+        }
+        self.hide_tabs();
+        match &space {
+            Space::Bots => self.section = Section::Bots,
+            Space::Project(path) => {
+                self.section = Section::Projects;
+                self.project = Some(path.clone());
+            }
+        }
+        if let Some(index) = self.hidden.iter().position(|hidden| hidden.space == space) {
+            let hidden = self.hidden.remove(index);
+            (self.tabs, self.active_tab) = (hidden.tabs, hidden.active_tab);
+        }
+    }
+
+    /// Moves the tabs that show to the tabs of their space.
+    fn hide_tabs(&mut self) {
+        let tabs = std::mem::take(&mut self.tabs);
+        let active = self.active_tab.take();
+        match self.space() {
+            Some(space) if !tabs.is_empty() => self.hidden.push(HiddenTabs {
+                space,
+                tabs,
+                active_tab: active,
+            }),
+            Some(_) => {}
+            None => {
+                for (index, tab) in tabs.into_iter().enumerate() {
+                    let space = tab.space(self.section);
+                    self.hide(space, tab, active == Some(index));
+                }
+            }
+        }
+    }
+
+    /// Adds `tab` to the tabs of `space`, which does not show.
+    fn hide(&mut self, space: Space, tab: Tab, active: bool) {
+        let index = match self.hidden.iter().position(|hidden| hidden.space == space) {
+            Some(index) => index,
+            None => {
+                self.hidden.push(HiddenTabs {
+                    space,
+                    tabs: Vec::new(),
+                    active_tab: None,
+                });
+                self.hidden.len() - 1
+            }
+        };
+        let hidden = &mut self.hidden[index];
+        let at = hidden.tabs.iter().position(|open| *open == tab);
+        let at = at.unwrap_or_else(|| {
+            hidden.tabs.push(tab);
+            hidden.tabs.len() - 1
+        });
+        if active || hidden.active_tab.is_none() {
+            hidden.active_tab = Some(at);
+        }
+    }
+
+    /// The tabs of all spaces.
+    pub fn all_tabs(&self) -> impl Iterator<Item = &Tab> {
+        let hidden = self.hidden.iter().flat_map(|hidden| &hidden.tabs);
+        self.tabs.iter().chain(hidden)
+    }
+
+    /// Puts each tab in the space it belongs to. Older versions kept the tabs
+    /// of all projects together, and earlier also those of the bots.
+    pub fn sort_tabs(&mut self) {
+        let other = match self.section {
             Section::Bots => Section::Projects,
             Section::Projects => Section::Bots,
         };
-        std::mem::swap(&mut self.tabs, &mut self.hidden_tabs);
-        std::mem::swap(&mut self.active_tab, &mut self.hidden_active_tab);
-    }
-
-    /// The tabs of both sections.
-    pub fn all_tabs(&self) -> impl Iterator<Item = &Tab> {
-        self.tabs.iter().chain(&self.hidden_tabs)
-    }
-
-    /// Puts each chat in its own section. Older versions kept all of them together.
-    pub fn sort_tabs(&mut self) {
-        for _ in 0..2 {
-            let section = self.section;
-            let strays = |tab: &Tab| tab.section().is_some_and(|of| of != section);
-            let moved: Vec<_> = self
-                .tabs
+        let active = self.active_tab.take();
+        let legacy_active = self.legacy_active_tab.take();
+        let tabs = std::mem::take(&mut self.tabs).into_iter().enumerate();
+        let tabs = tabs.map(|(index, tab)| (self.section, tab, active == Some(index)));
+        let legacy = std::mem::take(&mut self.legacy_tabs)
+            .into_iter()
+            .enumerate();
+        let legacy = legacy.map(|(index, tab)| (other, tab, legacy_active == Some(index)));
+        let all: Vec<_> = tabs.chain(legacy).collect();
+        // Without a project, the Projects section shows the one of its active tab.
+        if self.project.is_none() {
+            let projects = all.iter().filter_map(|(section, tab, active)| {
+                let Space::Project(path) = tab.space(*section) else {
+                    return None;
+                };
+                (*section == Section::Projects).then_some((path, *active))
+            });
+            let projects: Vec<_> = projects.collect();
+            let shown = projects
                 .iter()
-                .filter(|tab| strays(tab))
-                .cloned()
-                .collect();
-            let active = self.active_tab.and_then(|index| self.tabs.get(index));
-            let active = active.filter(|tab| strays(tab)).cloned();
-            self.retain_tabs(|tab| !strays(tab));
-            self.swap();
-            for tab in moved {
-                if !self.tabs.contains(&tab) {
-                    self.tabs.push(tab);
-                }
-            }
-            if let Some(index) = self
-                .tabs
-                .iter()
-                .position(|tab| Some(tab) == active.as_ref())
-            {
-                self.active_tab = Some(index);
-            } else if self.active_tab.is_none() && !self.tabs.is_empty() {
-                self.active_tab = Some(0);
-            }
+                .find(|(_, active)| *active)
+                .or(projects.first());
+            self.project = shown.map(|(path, _)| path.clone());
+        }
+        for (section, tab, active) in all {
+            let space = tab.space(section);
+            self.hide(space, tab, active);
+        }
+        if let Some(space) = self.space()
+            && let Some(index) = self.hidden.iter().position(|hidden| hidden.space == space)
+        {
+            let hidden = self.hidden.remove(index);
+            (self.tabs, self.active_tab) = (hidden.tabs, hidden.active_tab);
         }
     }
 
-    /// Activates `tab`, adding it at the end unless it is already open.
+    /// Activates `tab` in the tabs of its space, adding it at the end unless
+    /// it is already open.
     pub fn open_tab(&mut self, tab: Tab) {
+        self.show_space(tab.space(self.section));
         let index = self
             .tabs
             .iter()
@@ -333,7 +501,8 @@ impl Layout {
 
     /// Gives the tab of an unstarted chat its real session id.
     pub fn chat_started(&mut self, unstarted: &str, id: &str) {
-        for tab in self.tabs.iter_mut().chain(&mut self.hidden_tabs) {
+        let hidden = self.hidden.iter_mut().flat_map(|hidden| &mut hidden.tabs);
+        for tab in self.tabs.iter_mut().chain(hidden) {
             if let Tab::Chat { session_id, .. } = tab
                 && session_id == unstarted
             {
@@ -342,32 +511,37 @@ impl Layout {
         }
     }
 
-    /// Closes the tabs of both sections that `keep` rejects.
+    /// Closes the tabs of all spaces that `keep` rejects.
     pub fn retain_all_tabs(&mut self, mut keep: impl FnMut(&Tab) -> bool) {
-        for _ in 0..2 {
-            self.retain_tabs(&mut keep);
-            self.swap();
+        retain(&mut self.tabs, &mut self.active_tab, &mut keep);
+        for hidden in &mut self.hidden {
+            retain(&mut hidden.tabs, &mut hidden.active_tab, &mut keep);
         }
+        self.hidden.retain(|hidden| !hidden.tabs.is_empty());
     }
 
-    /// Keeps the active tab active, or else activates the one that takes its place.
-    fn retain_tabs(&mut self, mut keep: impl FnMut(&Tab) -> bool) {
-        let active = self.active_tab;
-        let mut kept_before_active = 0;
-        let mut index = 0;
-        self.tabs.retain(|tab| {
-            let kept = keep(tab);
-            if kept && active.is_some_and(|active| index < active) {
-                kept_before_active += 1;
-            }
-            index += 1;
-            kept
-        });
-        self.active_tab = match (active, self.tabs.len()) {
-            (None, _) | (_, 0) => None,
-            (Some(_), len) => Some(kept_before_active.min(len - 1)),
-        };
+    fn retain_tabs(&mut self, keep: impl FnMut(&Tab) -> bool) {
+        retain(&mut self.tabs, &mut self.active_tab, keep);
     }
+}
+
+/// Keeps the active tab active, or else activates the one that takes its place.
+fn retain(tabs: &mut Vec<Tab>, active_tab: &mut Option<usize>, mut keep: impl FnMut(&Tab) -> bool) {
+    let active = *active_tab;
+    let mut kept_before_active = 0;
+    let mut index = 0;
+    tabs.retain(|tab| {
+        let kept = keep(tab);
+        if kept && active.is_some_and(|active| index < active) {
+            kept_before_active += 1;
+        }
+        index += 1;
+        kept
+    });
+    *active_tab = match (active, tabs.len()) {
+        (None, _) | (_, 0) => None,
+        (Some(_), len) => Some(kept_before_active.min(len - 1)),
+    };
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -465,6 +639,7 @@ mod tests {
             projects: vec![Project {
                 path: "/work/demo".into(),
                 muted: true,
+                archived: vec!["s9".into()],
             }],
             bots: vec![Bot {
                 id: "bot-1".into(),
@@ -692,7 +867,8 @@ mod tests {
         };
         layout.sort_tabs();
         assert_eq!(layout.tabs, [chat(&project, "1"), file]);
-        assert_eq!(layout.active_tab, Some(1));
+        // The active tab went to the bots, so the first one is active.
+        assert_eq!(layout.active_tab, Some(0));
         let sorted = layout.clone();
         layout.sort_tabs();
         assert_eq!(layout, sorted);
@@ -701,17 +877,77 @@ mod tests {
         assert_eq!(layout.tabs, [chat(&bot, "2")]);
         layout.close_tab(0);
         layout.show(Section::Projects);
-        assert_eq!((layout.tabs.len(), layout.active_tab), (2, Some(1)));
+        assert_eq!((layout.tabs.len(), layout.active_tab), (2, Some(0)));
         layout.show(Section::Bots);
         assert_eq!((layout.tabs.len(), layout.active_tab), (0, None));
 
         layout.chat_started("1", "real");
         assert!(layout.all_tabs().any(|tab| *tab == chat(&project, "real")));
         layout.retain_all_tabs(|tab| tab.section().is_none());
+        let hidden = layout.hidden.iter().map(|hidden| hidden.tabs.len());
         assert_eq!(
-            (layout.section, layout.hidden_tabs.len()),
-            (Section::Bots, 1)
+            (layout.section, hidden.collect::<Vec<_>>()),
+            (Section::Bots, vec![1])
         );
+    }
+
+    #[test]
+    fn each_project_has_its_own_tabs() {
+        let chat = |project: &str, id: &str| Tab::Chat {
+            owner: Owner::Project(project.into()),
+            session_id: id.into(),
+        };
+        let file = |project: &str| Tab::File {
+            project: project.into(),
+            path: Path::new(project).join("a"),
+        };
+        let mut layout = Layout::default();
+        layout.open_tab(chat("/a", "1"));
+        layout.open_tab(file("/a"));
+        assert_eq!(layout.space(), Some(Space::Project("/a".into())));
+
+        // A chat of another project shows that project's tabs.
+        layout.open_tab(chat("/b", "2"));
+        assert_eq!(layout.space(), Some(Space::Project("/b".into())));
+        assert_eq!(layout.tabs, [chat("/b", "2")]);
+
+        layout.open_tab(file("/a"));
+        assert_eq!(layout.tabs, [chat("/a", "1"), file("/a")]);
+        assert_eq!(layout.active_tab, Some(1));
+
+        // Bots keep the project to come back to.
+        layout.show(Section::Bots);
+        assert!(layout.tabs.is_empty());
+        layout.show(Section::Projects);
+        assert_eq!(layout.project.as_deref(), Some(Path::new("/a")));
+
+        layout.show_space(Space::Project("/b".into()));
+        assert_eq!(layout.tabs, [chat("/b", "2")]);
+        assert_eq!(layout.all_tabs().count(), 3);
+    }
+
+    #[test]
+    fn the_subagents_tab_of_older_versions_opens_git() {
+        let older = r#"{"right_tab":"agents"}"#;
+        let layout: Layout = serde_json::from_str(older).unwrap();
+        assert_eq!(layout.right_tab, RightTab::Git);
+    }
+
+    #[test]
+    fn sorts_the_tabs_of_older_versions_into_spaces() {
+        let older = r#"{"section":"bots","tabs":[{"kind":"chat","owner":{"bot":"b"},"session_id":"1"}],
+            "active_tab":0,"hidden_tabs":[
+                {"kind":"chat","owner":{"project":"/a"},"session_id":"2"},
+                {"kind":"chat","owner":{"project":"/b"},"session_id":"3"}],
+            "hidden_active_tab":1}"#;
+        let mut layout: Layout = serde_json::from_str(older).unwrap();
+        layout.sort_tabs();
+        assert_eq!(layout.tabs.len(), 1);
+        assert_eq!(layout.project.as_deref(), Some(Path::new("/b")));
+        layout.show(Section::Projects);
+        assert!(matches!(&layout.tabs[..], [Tab::Chat { session_id, .. }] if session_id == "3"));
+        let saved = serde_json::to_string(&layout).unwrap();
+        assert!(!saved.contains("hidden_tabs"), "{saved}");
     }
 
     #[test]

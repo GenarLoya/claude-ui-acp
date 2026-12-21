@@ -18,7 +18,7 @@ use std::{
 use domain::{
     attention::Unseen,
     options::SessionOption,
-    state::{self, AppState, LeftTab, Owner, Section},
+    state::{self, AppState, LeftTab, Owner, Section, ThemeChoice},
     usage::UsageWindow,
 };
 use gpui::{
@@ -27,7 +27,8 @@ use gpui::{
     Window, actions, deferred, div, px,
 };
 use gpui_component::{
-    ActiveTheme as _, h_flex,
+    ActiveTheme as _, WindowExt as _, h_flex,
+    notification::{Notification, NotificationType},
     resizable::{ResizableState, h_resizable, resizable_panel},
     v_flex,
 };
@@ -78,9 +79,8 @@ mod tests;
 
 const KEY_CONTEXT: &str = "Workspace";
 
-/// Positions of the side panels in the resizable group.
+/// Position of the sidebar in the resizable group.
 const LEFT: usize = 0;
-const RIGHT: usize = 2;
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -148,8 +148,6 @@ pub struct Workspace {
     usage: Vec<UsageWindow>,
     /// The models that the last opened session offers.
     models: Option<SessionOption>,
-    /// The project whose panels show while no tab is open.
-    selected: Option<PathBuf>,
     /// The bot that is open in the Bots section, also without a tab.
     selected_bot: Option<String>,
     settings: Entity<SettingsView>,
@@ -157,18 +155,21 @@ pub struct Workspace {
     collapsed: HashSet<Owner>,
     /// The projects and bots that show every session.
     unfolded: HashSet<Owner>,
+    /// The projects that also list their archived sessions.
+    archived_shown: HashSet<PathBuf>,
     missing_folders: HashSet<PathBuf>,
     project_panels: HashMap<PathBuf, ProjectPanels>,
+    /// The subagents of the project that shows, a page of the settings.
     agents: Entity<AgentsPanel>,
     watch: Option<ProjectWatch>,
     quick_open: Option<(Entity<QuickOpen>, Subscription)>,
     /// Wakes up each minute.
     clock: Task<()>,
-    /// The last problem, shown in the status bar.
-    notice: Option<SharedString>,
+    /// Problems to show as toasts on the next render.
+    notices: Vec<SharedString>,
     panels: Entity<ResizableState>,
     focus: FocusHandle,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 5],
 }
 
 impl Workspace {
@@ -187,15 +188,25 @@ impl Workspace {
         let focus = cx.focus_handle();
         // Key bindings only reach the workspace while focus is inside it.
         window.focus(&focus, cx);
-        let agents = cx.new(|cx| AgentsPanel::new(services.home.as_deref(), cx));
+        let user_agents = cx.new(|cx| AgentsPanel::new(services.home.as_deref(), cx));
+        let agents = cx.new(|cx| AgentsPanel::new(None, cx));
         let (settings, page) = (state.settings.clone(), state.layout.settings_page);
-        let settings = cx.new(|cx| SettingsView::new(settings, page, window, cx));
+        let pages = [user_agents.clone(), agents.clone()];
+        let settings = cx.new(|cx| SettingsView::new(settings, page, pages, window, cx));
         let subscriptions = [
             cx.subscribe(&settings, |this, _, SettingsChanged(settings), cx| {
                 this.state.settings = settings.clone();
                 this.save(cx);
             }),
+            Self::follow_agents(&user_agents, window, cx),
             Self::follow_agents(&agents, window, cx),
+            // A theme that follows the system changes with it.
+            cx.observe_window_appearance(window, |this, _, cx| {
+                let appearance = &this.state.settings.appearance;
+                if appearance.theme == ThemeChoice::System {
+                    crate::appearance::apply(appearance, cx);
+                }
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.window_activated(cx);
@@ -214,18 +225,18 @@ impl Workspace {
             busy: HashSet::new(),
             usage: Vec::new(),
             models: None,
-            selected: None,
             selected_bot: None,
             settings,
             collapsed: HashSet::new(),
             unfolded: HashSet::new(),
+            archived_shown: HashSet::new(),
             missing_folders: HashSet::new(),
             project_panels: HashMap::new(),
             agents,
             watch: None,
             quick_open: None,
             clock: Task::ready(()),
-            notice,
+            notices: notice.into_iter().collect(),
             panels: cx.new(|_| ResizableState::default()),
             focus,
             _subscriptions: subscriptions,
@@ -248,14 +259,35 @@ impl Workspace {
         if let Some(path) = &self.services.state_path
             && let Err(error) = self.state.save(path)
         {
-            self.notice = Some(error.to_string().into());
+            self.notices.push(error.to_string().into());
         }
         cx.notify();
     }
 
     fn notice(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.notice = Some(message.into());
+        self.notices.push(message.into());
         cx.notify();
+    }
+
+    /// Shows the waiting problems as error toasts that stay until closed.
+    /// The same problem again replaces its toast.
+    fn show_notices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        struct Notice;
+        for message in self.notices.drain(..) {
+            let toast = Notification::new()
+                .with_type(NotificationType::Error)
+                .id1::<Notice>(message.clone())
+                .autohide(false)
+                .content(move |_, _, _| {
+                    div()
+                        .debug_selector(|| "notice".into())
+                        .text_sm()
+                        .child(message.clone())
+                        .into_any_element()
+                });
+            // The toasts live in the root, which may not be updated while it renders.
+            window.defer(cx, move |window, cx| window.push_notification(toast, cx));
+        }
     }
 
     fn adapter_path(&self) -> Option<&Path> {
@@ -275,6 +307,7 @@ impl Workspace {
             Owner::Project(path) => state::Project {
                 path: path.clone(),
                 muted: false,
+                archived: Vec::new(),
             }
             .name()
             .into(),
@@ -335,24 +368,18 @@ impl Workspace {
 
     fn panels_resized(&mut self, cx: &mut Context<Self>) {
         let sizes = self.panels.read(cx).sizes().clone();
-        let has_right_side = self.has_right_side();
         let layout = &mut self.state.layout;
         // A hidden panel keeps the width it had.
         if let Some(width) = sizes.get(LEFT).filter(|_| layout.left_visible) {
             layout.left_width = f32::from(*width);
-        }
-        if let Some(width) = sizes
-            .get(RIGHT)
-            .filter(|_| layout.right_visible && has_right_side)
-        {
-            layout.right_width = f32::from(*width);
         }
         self.save(cx);
     }
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.show_notices(window, cx);
         let layout = &self.state.layout;
         let panels = h_resizable("workspace-panels")
             .with_state(&self.panels)
@@ -368,14 +395,6 @@ impl Render for Workspace {
                 resizable_panel()
                     .size_range(px(320.)..Pixels::MAX)
                     .child(self.render_center(cx)),
-            )
-            .child(
-                resizable_panel()
-                    .visible(layout.right_visible && self.has_right_side())
-                    .size(px(layout.right_width))
-                    .size_range(px(240.)..px(800.))
-                    .fixed()
-                    .child(self.render_right_panel(cx)),
             )
             .on_resize(
                 cx.listener(|this, _: &Entity<ResizableState>, _, cx| this.panels_resized(cx)),
@@ -413,8 +432,7 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .child(self.render_left_rail(cx))
-                    .child(div().flex_1().min_w_0().h_full().child(panels))
-                    .children(self.has_right_side().then(|| self.render_right_rail(cx))),
+                    .child(div().flex_1().min_w_0().h_full().child(panels)),
             )
             .child(self.render_status_bar(cx))
             .children(self.quick_open.as_ref().map(|(view, _)| {

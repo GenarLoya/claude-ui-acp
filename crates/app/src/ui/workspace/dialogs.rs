@@ -1,6 +1,8 @@
 //! The dialogs that the sidebar and the status bar open.
 
-use domain::state::{LeftTab, Owner, Project};
+use std::path::PathBuf;
+
+use domain::state::{LeftTab, Owner, Project, Space};
 use gpui::{AppContext as _, Context, PathPromptOptions, Window};
 
 use super::Workspace;
@@ -36,12 +38,7 @@ impl Workspace {
     }
 
     /// Adds a folder, or selects the project that it already is.
-    pub fn add_project(
-        &mut self,
-        path: std::path::PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn add_project(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.add_project(&path) {
             self.read_past_sessions(vec![path.clone()], cx);
         }
@@ -50,15 +47,25 @@ impl Workspace {
 
     pub(super) fn select_project(
         &mut self,
-        path: std::path::PathBuf,
+        path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.collapsed.remove(&Owner::Project(path.clone()));
-        self.selected = Some(path);
-        self.show_section(LeftTab::Projects, window, cx);
         self.check_folders();
-        self.update_active_project(window, cx);
+        self.show_project(path, window, cx);
+    }
+
+    /// Shows the Projects section with the tabs of the project at `path`.
+    pub(super) fn show_project(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_section(LeftTab::Projects, window, cx);
+        self.state.layout.show_space(Space::Project(path));
+        self.tab_changed(window, cx);
         self.save(cx);
     }
 
@@ -110,7 +117,6 @@ impl Workspace {
             Owner::Project(path) => {
                 self.state.remove_project(path);
                 self.project_panels.remove(path);
-                self.selected = self.selected.take().filter(|selected| selected != path);
             }
             Owner::Bot(id) => {
                 self.state.remove_bot(id);
@@ -127,6 +133,7 @@ impl Workspace {
         let title = if id.is_some() { "Edit bot" } else { "New bot" };
         let bot = id.as_deref().and_then(|id| self.state.bot(id)).cloned();
         let models = self.models.clone();
+        let home = self.services.home.clone();
         let form = cx.new(|cx| {
             let save = move |draft, _: &mut Window, cx: &mut gpui::App| {
                 this.update(cx, |this, cx| {
@@ -141,7 +148,7 @@ impl Workspace {
                     Ok(())
                 })
             };
-            BotForm::new(bot.as_ref(), models, save, window, cx)
+            BotForm::new(bot.as_ref(), models, home, save, window, cx)
         });
         open_form(title, form, window, cx);
     }

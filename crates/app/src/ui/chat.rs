@@ -12,8 +12,7 @@ use std::{
 
 use domain::{
     chat::{
-        Answer, Chat, Entry, Permission, PlanStatus, PlanStep, SessionState, ToolCall, ToolContent,
-        ToolStatus,
+        Answer, Chat, Entry, Permission, PlanStatus, PlanStep, ToolCall, ToolContent, ToolStatus,
     },
     form::FormAnswer,
 };
@@ -26,9 +25,11 @@ use gpui::{
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
+    clipboard::Clipboard,
     diff::{Diff, DiffFile, DiffHunkSeparator, DiffState},
     h_flex,
     message_scroller::{MessageScroller, MessageScrollerState},
+    skeleton::Skeleton,
     spinner::Spinner,
     text::{TextView, TextViewState},
     v_flex,
@@ -85,6 +86,9 @@ enum Body {
         hunks: usize,
     },
 }
+
+/// The widest that the messages and the input get.
+const THREAD_WIDTH: f32 = 820.;
 
 pub struct ChatView {
     session: Entity<Session>,
@@ -222,6 +226,14 @@ impl ChatView {
         let this = cx.weak_entity();
         TextView::new(text)
             .selectable(true)
+            .code_block_actions(|block, _, _| {
+                // The text view gives each code block its own id scope.
+                div().debug_selector(|| "copy-code".into()).child(
+                    Clipboard::new("copy")
+                        .value(block.code())
+                        .tooltip("Copy code"),
+                )
+            })
             .on_link_click(move |url, _, _, cx| {
                 // The view is gone only when its window is closing.
                 let _ = this.update(cx, |this, cx| this.open_link(url, cx));
@@ -382,7 +394,7 @@ impl ChatView {
         div()
             .debug_selector(move || format!("entry-{index}"))
             .w_full()
-            .max_w(px(820.))
+            .max_w(px(THREAD_WIDTH))
             .mx_auto()
             .pb_3()
             .child(content)
@@ -584,6 +596,43 @@ impl ChatView {
         }
     }
 
+    /// Stands in for the messages while the session opens and has none yet.
+    fn render_skeleton(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let session = self.session.read(cx);
+        if *session.phase() != Phase::Opening || !session.chat().entries().is_empty() {
+            return None;
+        }
+        let line = |width: f32| Skeleton::new().w(gpui::relative(width));
+        let reply = || {
+            v_flex()
+                .gap_2()
+                .child(line(1.))
+                .child(line(0.9))
+                .child(line(0.6))
+        };
+        Some(
+            v_flex()
+                .debug_selector(|| "chat-skeleton".into())
+                .size_full()
+                .max_w(px(THREAD_WIDTH))
+                .mx_auto()
+                .px_3()
+                .py_4()
+                .gap_6()
+                // A message of the user at the right, then the replies.
+                .child(
+                    h_flex().justify_end().child(
+                        Skeleton::new()
+                            .w(px(240.))
+                            .h(px(36.))
+                            .rounded(cx.theme().radius_lg),
+                    ),
+                )
+                .child(reply())
+                .child(reply()),
+        )
+    }
+
     /// Why the session cannot go on.
     fn render_problem(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
         let code = |id: &'static str, text: SharedString| {
@@ -653,33 +702,6 @@ impl ChatView {
             ),
         )
     }
-
-    fn render_activity(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
-        let session = self.session.read(cx);
-        let (icon, text) = match session.chat().state() {
-            _ if *session.phase() == Phase::Opening => (
-                Spinner::new().xsmall().into_any_element(),
-                "Starting Claude Code…",
-            ),
-            SessionState::Working => (Spinner::new().xsmall().into_any_element(), "Working…"),
-            SessionState::NeedsYou => (
-                Icon::new(IconName::CircleAlert).xsmall().into_any_element(),
-                "Needs your answer",
-            ),
-            SessionState::Idle | SessionState::Done | SessionState::Failed => return None,
-        };
-        Some(
-            h_flex()
-                .debug_selector(|| "activity".into())
-                .px_4()
-                .py_2()
-                .gap_2()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(icon)
-                .child(text),
-        )
-    }
 }
 
 impl Render for ChatView {
@@ -694,17 +716,26 @@ impl Render for ChatView {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.attach(paths.paths().to_vec(), window, cx);
             }))
-            .child(
-                div().flex_1().min_h_0().child(
+            .child(div().flex_1().min_h_0().map(|area| {
+                match self.render_skeleton(cx) {
+                    Some(skeleton) => area.child(skeleton),
                     // A hidden row must not leave a gap.
-                    MessageScroller::new("chat", self.scroller.clone(), render_row)
-                        .with_row_style(StyleRefinement::default().pb_0()),
-                ),
-            )
-            .children(self.render_activity(cx))
+                    None => area.child(
+                        MessageScroller::new("chat", self.scroller.clone(), render_row)
+                            .with_row_style(StyleRefinement::default().pb_0()),
+                    ),
+                }
+            }))
             .children(self.render_problem(cx))
             .children(self.render_notices(cx))
-            .child(self.input.clone())
+            .child(
+                // The input keeps its margin, which matches the padding of the rows.
+                div()
+                    .w_full()
+                    .max_w(px(THREAD_WIDTH + 24.))
+                    .mx_auto()
+                    .child(self.input.clone()),
+            )
     }
 }
 
@@ -977,23 +1008,65 @@ mod tests {
     }
 
     #[gpui::test]
-    fn shows_a_turn_as_it_arrives(cx: &mut TestAppContext) {
-        let (events, view, opened, cx) = open(cx);
-        let send = |update, cx: &mut VisualTestContext| {
-            events.unbounded_send(Event::Chat(update)).unwrap();
-            settle(cx);
-        };
-        assert!(cx.debug_bounds("activity").is_some(), "it is starting");
+    fn shows_a_skeleton_until_the_session_opens(cx: &mut TestAppContext) {
+        let (events, _, _, cx) = open(cx);
+        assert!(cx.debug_bounds("chat-skeleton").is_some());
+
         events
             .unbounded_send(Event::Opened {
                 session_id: "s".into(),
             })
             .unwrap();
         settle(cx);
-        assert!(cx.debug_bounds("activity").is_none());
+        assert!(cx.debug_bounds("chat-skeleton").is_none());
+    }
+
+    #[gpui::test]
+    fn copies_a_code_block(cx: &mut TestAppContext) {
+        let (events, _, _, cx) = open(cx);
+        let text = "Run:\n\n```sh\ncargo test\n```\n";
+        let update = Update::AgentChunk(Message::from(text));
+        events.unbounded_send(Event::Chat(update)).unwrap();
+        settle(cx);
+
+        click(cx, "copy-code");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref().map(str::trim_end), Some("cargo test"));
+    }
+
+    #[gpui::test]
+    fn the_input_is_as_wide_as_the_messages(cx: &mut TestAppContext) {
+        let (events, _, _, cx) = open(cx);
+        for width in [1400., 500.] {
+            cx.simulate_resize(size(px(width), px(800.)));
+            let prompt = Update::PromptSent("hi".into());
+            events.unbounded_send(Event::Chat(prompt)).unwrap();
+            settle(cx);
+            let entry = cx.debug_bounds("entry-0").unwrap();
+            let input = cx.debug_bounds("input-bar").unwrap();
+            assert_eq!(
+                (input.left(), input.right()),
+                (entry.left(), entry.right()),
+                "{width}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn shows_a_turn_as_it_arrives(cx: &mut TestAppContext) {
+        let (events, view, opened, cx) = open(cx);
+        let send = |update, cx: &mut VisualTestContext| {
+            events.unbounded_send(Event::Chat(update)).unwrap();
+            settle(cx);
+        };
+        events
+            .unbounded_send(Event::Opened {
+                session_id: "s".into(),
+            })
+            .unwrap();
+        settle(cx);
 
         send(Update::PromptSent("hi".into()), cx);
-        assert!(cx.debug_bounds("activity").is_some());
 
         // Thoughts stay closed until clicked.
         send(Update::ThoughtChunk(chunk("hmm")), cx);
@@ -1054,7 +1127,6 @@ mod tests {
         assert!(cx.debug_bounds("entry-5").is_none());
 
         send(Update::TurnEnded(TurnEnd::Done), cx);
-        assert!(cx.debug_bounds("activity").is_none());
         // What the user closed stays closed.
         assert!(cx.debug_bounds("body-3").is_none());
     }

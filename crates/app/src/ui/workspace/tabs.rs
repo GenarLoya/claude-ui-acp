@@ -11,10 +11,10 @@ use domain::{
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _,
+    div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, IconName, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     tab::{Tab, TabBar},
@@ -192,7 +192,7 @@ impl Workspace {
                 }
             }
             SessionEvent::Usage(windows) => self.usage.clone_from(windows),
-            SessionEvent::Notice(message) => self.notice = Some(message.clone().into()),
+            SessionEvent::Notice(message) => self.notices.push(message.clone().into()),
             SessionEvent::Opened { .. } => {
                 self.features = session.read(cx).features();
                 let mut chats = self.chats.iter();
@@ -411,15 +411,9 @@ impl Workspace {
             }
             None => return,
         };
-        match owner {
-            Owner::Bot(id) => self.selected_bot = Some(id),
-            Owner::Project(path) if self.state.projects.iter().any(|it| it.path == path) => {
-                // A bot can work in the folder of a project.
-                if self.state.layout.section == Section::Projects {
-                    self.selected = Some(path);
-                }
-            }
-            Owner::Project(_) => {}
+        // A project is remembered by the tabs that show, as each has its own.
+        if let Owner::Bot(id) = owner {
+            self.selected_bot = Some(id);
         }
     }
 
@@ -505,8 +499,14 @@ impl Workspace {
             state::Tab::File { path, .. } => self.files.get(path).map(|file| file.view.clone()),
             state::Tab::Chat { .. } | state::Tab::Diff { .. } => None,
         };
-        // A file that the other section also has open loses nothing.
-        let elsewhere = self.state.layout.hidden_tabs.contains(&tab);
+        // A file that another space also has open loses nothing.
+        let elsewhere = self
+            .state
+            .layout
+            .all_tabs()
+            .filter(|open| **open == tab)
+            .count()
+            > 1;
         let Some(file) = file.filter(|file| file.read(cx).is_unsaved() && !elsewhere) else {
             return self.close_tab(&tab, window, cx);
         };
@@ -752,11 +752,42 @@ impl Workspace {
                             .map(|(ix, tab)| self.render_tab(ix, tab, cx)),
                     )
                     .when_some(layout.active_tab, |bar, index| bar.selected_index(index))
+                    .suffix(
+                        div().debug_selector(|| "toggle-right".into()).px_1().child(
+                            Button::new("toggle-right")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(gpui_kit_assets::IconName::PanelRight))
+                                .selected(layout.right_visible)
+                                .tooltip("Git and files")
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_right(cx))),
+                        ),
+                    )
                     .on_click(cx.listener(|this, index: &usize, window, cx| {
                         this.activate_tab(*index, window, cx);
                     })),
             )
-            .child(div().flex_1().min_h_0().child(self.render_tab_content(cx)))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_tab_content(cx))
+                    // Git and files float at the right edge, and the tab keeps
+                    // to the space left of them, so a chat centers in it.
+                    .when(layout.right_visible && self.has_right_side(), |content| {
+                        content.pr(px(layout.right_width)).child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .bottom_0()
+                                .w(px(layout.right_width))
+                                .occlude()
+                                .child(self.render_right_panel(cx)),
+                        )
+                    }),
+            )
     }
 
     /// Whether a session can take messages.

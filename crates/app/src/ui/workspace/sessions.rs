@@ -1,6 +1,6 @@
-//! Renaming, forking and deleting the sessions of projects and bots.
+//! Renaming, forking, archiving and deleting the sessions of projects and bots.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use domain::{
     chat::SessionState,
@@ -37,6 +37,10 @@ impl Workspace {
             let state = chat.session.read(cx).chat().state();
             matches!(state, SessionState::Working | SessionState::NeedsYou)
         });
+        let archived = match owner {
+            Owner::Project(path) => Some(self.is_archived(path, id)),
+            Owner::Bot(_) => None,
+        };
         let (this, owner, id) = (cx.weak_entity(), owner.clone(), id.to_owned());
         move |menu| {
             type Action = fn(&mut Workspace, Owner, String, &mut Window, &mut Context<Workspace>);
@@ -56,12 +60,42 @@ impl Workspace {
                 (features.fork, "Fork chat", !works, Self::fork),
                 (features.delete, "Delete chat…", true, Self::ask_delete),
             ];
-            actions.into_iter().filter(|(offered, ..)| *offered).fold(
+            let archive = archived.map(|archived| match archived {
+                true => item("Unarchive chat", stored, Self::unarchive),
+                false => item("Archive chat", stored && !works, Self::archive),
+            });
+            let menu = actions.into_iter().filter(|(offered, ..)| *offered).fold(
                 menu,
                 |menu, (_, label, enabled, action)| {
                     menu.item(item(label, stored && enabled, action))
                 },
-            )
+            );
+            archive.into_iter().fold(menu, PopupMenu::item)
+        }
+    }
+
+    fn is_archived(&self, path: &Path, id: &str) -> bool {
+        let project = self.state.projects.iter().find(|it| it.path == path);
+        project.is_some_and(|project| project.is_archived(id))
+    }
+
+    /// Hides a project session from its list, and closes its tab.
+    fn archive(&mut self, owner: Owner, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_archived(&owner, &id, true, cx);
+        self.close_chat(&id, window, cx);
+    }
+
+    fn unarchive(&mut self, owner: Owner, id: String, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_archived(&owner, &id, false, cx);
+    }
+
+    fn set_archived(&mut self, owner: &Owner, id: &str, archived: bool, cx: &mut Context<Self>) {
+        let Owner::Project(path) = owner else { return };
+        let project = self.state.projects.iter_mut().find(|it| it.path == *path);
+        if let Some(project) = project {
+            project.set_archived(id, archived);
+            self.save(cx);
+            cx.notify();
         }
     }
 
@@ -205,6 +239,9 @@ impl Workspace {
             }
             for bot in &mut this.state.bots {
                 bot.forget_session(&forgotten);
+            }
+            for project in &mut this.state.projects {
+                project.set_archived(&forgotten, false);
             }
             this.save(cx);
         };

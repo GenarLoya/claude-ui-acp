@@ -12,6 +12,18 @@ impl Project {
             .to_string_lossy()
             .into_owned()
     }
+
+    pub fn is_archived(&self, session: &str) -> bool {
+        self.archived.iter().any(|archived| archived == session)
+    }
+
+    /// Moves `session` into or out of the archived sessions.
+    pub fn set_archived(&mut self, session: &str, archived: bool) {
+        self.archived.retain(|it| it != session);
+        if archived {
+            self.archived.push(session.to_owned());
+        }
+    }
 }
 
 impl AppState {
@@ -22,6 +34,7 @@ impl AppState {
             self.projects.push(Project {
                 path: path.to_owned(),
                 muted: false,
+                archived: Vec::new(),
             });
         }
         is_new
@@ -30,6 +43,9 @@ impl AppState {
     /// Also closes the project's tabs.
     pub fn remove_project(&mut self, path: &Path) {
         self.projects.retain(|project| project.path != path);
+        if self.layout.project.as_deref() == Some(path) {
+            self.layout.project = None;
+        }
         let owner = Owner::Project(path.to_owned());
         self.layout.retain_all_tabs(|tab| match tab {
             Tab::Chat { owner: of, .. } => *of != owner,
@@ -50,6 +66,22 @@ mod tests {
         assert!(state.add_project(Path::new("/other/app")));
         assert_eq!(state.projects.len(), 2);
         assert_eq!(state.projects[0].name(), "app");
+    }
+
+    #[test]
+    fn archives_a_session_once() {
+        let mut state = AppState::default();
+        state.add_project(Path::new("/a"));
+        let project = &mut state.projects[0];
+        project.set_archived("s1", true);
+        project.set_archived("s1", true);
+        project.set_archived("s2", true);
+        assert_eq!(project.archived, ["s1", "s2"]);
+        assert!(project.is_archived("s1"));
+
+        project.set_archived("s1", false);
+        assert!(!project.is_archived("s1"));
+        assert_eq!(project.archived, ["s2"]);
     }
 
     #[test]

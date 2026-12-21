@@ -23,6 +23,8 @@ pub enum SessionState {
 pub struct Chat {
     entries: Vec<Entry>,
     queued: Vec<Queued>,
+    /// Messages the app holds until the running turn ends, in sending order.
+    waiting: Vec<Message>,
     state: SessionState,
 }
 
@@ -275,6 +277,37 @@ impl Chat {
 
     pub fn queued(&self) -> &[Queued] {
         &self.queued
+    }
+
+    pub fn waiting(&self) -> &[Message] {
+        &self.waiting
+    }
+
+    /// Holds a message until the running turn ends.
+    pub fn enqueue(&mut self, message: Message) {
+        self.waiting.push(message);
+    }
+
+    pub fn remove_waiting(&mut self, index: usize) -> Option<Message> {
+        (index < self.waiting.len()).then(|| self.waiting.remove(index))
+    }
+
+    /// Moves a waiting message one place earlier; the first stays first.
+    pub fn move_up(&mut self, index: usize) {
+        if (1..self.waiting.len()).contains(&index) {
+            self.waiting.swap(index - 1, index);
+        }
+    }
+
+    /// Moves a waiting message one place later; the last stays last.
+    pub fn move_down(&mut self, index: usize) {
+        if index + 1 < self.waiting.len() {
+            self.waiting.swap(index, index + 1);
+        }
+    }
+
+    pub fn take_next(&mut self) -> Option<Message> {
+        self.remove_waiting(0)
     }
 
     pub fn state(&self) -> SessionState {
@@ -936,6 +969,34 @@ mod tests {
         assert_eq!(chat.entries()[3], user("c"));
         assert!(matches!(&chat.entries()[4], Entry::Error(reason) if reason.ends_with("no")));
         assert!(chat.queued().is_empty());
+    }
+
+    #[test]
+    fn waiting_messages_keep_their_order() {
+        let mut chat = Chat::default();
+        for text in ["a", "b", "c"] {
+            chat.enqueue(text.into());
+        }
+        let texts = |chat: &Chat| -> Vec<String> {
+            chat.waiting().iter().map(|it| it.text.clone()).collect()
+        };
+        assert_eq!(texts(&chat), ["a", "b", "c"]);
+
+        chat.move_up(0);
+        chat.move_down(2);
+        assert_eq!(texts(&chat), ["a", "b", "c"]);
+        chat.move_up(2);
+        assert_eq!(texts(&chat), ["a", "c", "b"]);
+        chat.move_down(0);
+        assert_eq!(texts(&chat), ["c", "a", "b"]);
+
+        assert_eq!(chat.remove_waiting(1).map(|it| it.text), Some("a".into()));
+        assert_eq!(chat.remove_waiting(5), None);
+        assert_eq!(chat.take_next().map(|it| it.text), Some("c".into()));
+        assert_eq!(chat.take_next().map(|it| it.text), Some("b".into()));
+        assert_eq!(chat.take_next(), None);
+        // Waiting messages are not in the chat.
+        assert!(chat.entries().is_empty());
     }
 
     #[test]

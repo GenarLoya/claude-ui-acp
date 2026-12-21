@@ -4,6 +4,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use domain::{
@@ -11,31 +12,38 @@ use domain::{
     command::{self, SlashCommand},
     image::{Image, ImageError, ImageFormat},
     mention,
-    options::{Choice, SessionOption},
+    options::{Choice, OptionKind, SessionOption},
 };
 use gpui::{
-    Anchor, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity,
+    Anchor, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FontWeight,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription,
     Task, Window, div, img, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonRounded, ButtonVariants as _},
     h_flex,
     input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
     progress::ProgressCircle,
+    spinner::Spinner,
     tooltip::Tooltip,
     v_flex,
 };
 
 use crate::{
-    adapters::files::{Attachment, attachment, project_files},
-    session::{Phase, Session},
+    adapters::{
+        files::{Attachment, attachment, project_files},
+        git::{self, Branches},
+    },
+    session::{Phase, Session, SessionEvent},
 };
 
 const MAX_MATCHES: usize = 8;
+
+/// The roundness of the input and of the queue above it.
+const CARD_RADIUS: f32 = 12.;
 
 pub struct InputBar {
     session: Entity<Session>,
@@ -52,7 +60,14 @@ pub struct InputBar {
     problem: Option<SharedString>,
     /// Where the mention or command starts whose list the user closed with Escape.
     dismissed: Option<usize>,
-    _subscriptions: [Subscription; 2],
+    /// Whether the messages that wait show, or only their header.
+    queue_open: bool,
+    /// The branches of the session's folder; `None` outside a repository.
+    branches: Option<Branches>,
+    load_branches: Option<Task<()>>,
+    /// The folder's path was copied a moment ago.
+    folder_copied: bool,
+    _subscriptions: [Subscription; 3],
 }
 
 /// The open list of files or commands.
@@ -123,8 +138,14 @@ impl InputBar {
                 }
                 cx.notify();
             }),
+            // A turn can change the branch, and so can the user elsewhere.
+            cx.subscribe(&session, |this, _, event, cx| {
+                if *event == SessionEvent::StateChanged {
+                    this.load_branches(cx);
+                }
+            }),
         ];
-        Self {
+        let mut bar = Self {
             session,
             text,
             files: Vec::new(),
@@ -134,8 +155,58 @@ impl InputBar {
             images: Vec::new(),
             problem: None,
             dismissed: None,
+            queue_open: true,
+            branches: None,
+            load_branches: None,
+            folder_copied: false,
             _subscriptions: subscriptions,
-        }
+        };
+        bar.load_branches(cx);
+        bar
+    }
+
+    fn load_branches(&mut self, cx: &mut Context<Self>) {
+        let folder = self.session.read(cx).cwd().to_owned();
+        let task = cx.spawn(async move |this, cx| {
+            let branches = cx.background_spawn(async move { git::branches(&folder) });
+            let branches = branches.await.ok().flatten();
+            this.update(cx, |this, cx| {
+                this.branches = branches;
+                cx.notify();
+            })
+            .ok();
+        });
+        self.load_branches = Some(task);
+    }
+
+    fn switch_branch(&mut self, branch: String, cx: &mut Context<Self>) {
+        let folder = self.session.read(cx).cwd().to_owned();
+        let task = cx.spawn(async move |this, cx| {
+            let switched = cx.background_spawn(async move { git::switch(&folder, &branch) });
+            let switched = switched.await;
+            this.update(cx, |this, cx| {
+                this.problem = switched.err().map(Into::into);
+                this.load_branches(cx);
+            })
+            .ok();
+        });
+        self.load_branches = Some(task);
+    }
+
+    fn copy_folder(&mut self, cx: &mut Context<Self>) {
+        let folder = self.session.read(cx).cwd().display().to_string();
+        cx.write_to_clipboard(ClipboardItem::new_string(folder));
+        self.folder_copied = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            this.update(cx, |this, cx| {
+                this.folder_copied = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -153,11 +224,13 @@ impl InputBar {
         }
         let text = self.text.read(cx).value().trim().to_owned();
         let images = self.images.drain(..).map(|(image, _)| image).collect();
-        self.session.read(cx).prompt(Message {
+        let message = Message {
             id: None,
             text,
             images,
-        });
+        };
+        self.session
+            .update(cx, |session, cx| session.prompt(message, cx));
         self.text
             .update(cx, |text, cx| text.set_value("", window, cx));
         self.list = None;
@@ -477,6 +550,254 @@ impl InputBar {
             }))
     }
 
+    /// The messages that wait for the turn to end, and those being steered into it.
+    fn render_queue(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let chat = self.session.read(cx).chat();
+        let (steering, waiting) = (chat.queued(), chat.waiting());
+        if steering.is_empty() && waiting.is_empty() {
+            return None;
+        }
+        let running = matches!(chat.state(), SessionState::Working | SessionState::NeedsYou);
+        let (send_label, send_tooltip) = if running {
+            ("Steer", "Send it into this turn now")
+        } else {
+            ("Send", "Send it now")
+        };
+        let last = waiting.len().saturating_sub(1);
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let this = cx.weak_entity();
+        let row = |text: &str, images: bool| {
+            h_flex()
+                .gap_2()
+                .text_sm()
+                .child(div().flex_1().min_w_0().truncate().child(text.to_owned()))
+                .when(images, |row| {
+                    row.child(
+                        Icon::new(gpui_kit_assets::IconName::Paperclip)
+                            .xsmall()
+                            .text_color(muted),
+                    )
+                })
+        };
+        let steering = steering.iter().map(|queued| {
+            let message = &queued.message;
+            h_flex()
+                .debug_selector(|| "queued".into())
+                .gap_2()
+                .child(Spinner::new().xsmall().color(muted))
+                .child(row(&message.text, !message.images.is_empty()).flex_1())
+                .child(div().text_xs().text_color(muted).child("Steering…"))
+        });
+        let waiting = waiting.iter().enumerate().map(|(index, message)| {
+            let this = this.clone();
+            let item =
+                move |label: &'static str,
+                      act: fn(&mut Self, usize, &mut Window, &mut Context<Self>)| {
+                    let this = this.clone();
+                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        this.update(cx, |this, cx| act(this, index, window, cx))
+                            .ok();
+                    })
+                };
+            h_flex()
+                .debug_selector(move || format!("waiting-{index}"))
+                .gap_2()
+                .child(
+                    Icon::new(gpui_kit_assets::IconName::ListEnd)
+                        .small()
+                        .text_color(muted),
+                )
+                .child(row(&message.text, !message.images.is_empty()).flex_1())
+                .child(
+                    div()
+                        .debug_selector(move || format!("waiting-menu-{index}"))
+                        .child(
+                            Button::new(("waiting-menu", index))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronDown)
+                                .tooltip("Edit, move or delete")
+                                .dropdown_menu_with_anchor(
+                                    Anchor::BottomRight,
+                                    move |menu, _, _| {
+                                        menu.item(item("Edit", |this, index, window, cx| {
+                                            this.edit_waiting(index, window, cx);
+                                        }))
+                                        .item(
+                                            item("Move up", |this, index, _, cx| {
+                                                this.session.update(cx, |session, cx| {
+                                                    session.move_waiting(index, true, cx);
+                                                });
+                                            })
+                                            .disabled(index == 0),
+                                        )
+                                        .item(
+                                            item("Move down", |this, index, _, cx| {
+                                                this.session.update(cx, |session, cx| {
+                                                    session.move_waiting(index, false, cx);
+                                                });
+                                            })
+                                            .disabled(index == last),
+                                        )
+                                        .separator()
+                                        .item(item(
+                                            "Delete",
+                                            |this, index, _, cx| {
+                                                this.session.update(cx, |session, cx| {
+                                                    session.remove_waiting(index, cx);
+                                                });
+                                            },
+                                        ))
+                                    },
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || format!("steer-{index}"))
+                        .child(
+                            Button::new(("steer", index))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(gpui_kit_assets::IconName::CornerDownLeft))
+                                .label(send_label)
+                                .tooltip(send_tooltip)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.session
+                                        .update(cx, |session, cx| session.steer_now(index, cx));
+                                })),
+                        ),
+                )
+        });
+        let open = self.queue_open;
+        let chevron = if open {
+            IconName::ChevronUp
+        } else {
+            IconName::ChevronDown
+        };
+        Some(
+            v_flex()
+                .debug_selector(|| "queue".into())
+                .mx_2()
+                // It tucks under the top of the input.
+                .mb(px(-CARD_RADIUS))
+                .px_3()
+                .pt_2()
+                .pb(px(CARD_RADIUS + 6.))
+                .gap_1p5()
+                .border_1()
+                .border_color(theme.border)
+                .rounded_t(px(CARD_RADIUS))
+                .bg(theme.secondary)
+                .child(
+                    h_flex()
+                        .id("queue-toggle")
+                        .debug_selector(|| "queue-toggle".into())
+                        .gap_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .child("Queued")
+                        .child(Icon::new(chevron).xsmall().text_color(muted))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.queue_open = !this.queue_open;
+                            cx.notify();
+                        })),
+                )
+                .when(open, |queue| queue.children(steering).children(waiting)),
+        )
+    }
+
+    /// The session's folder, which a click copies, and its branch, which a click changes.
+    fn render_place(&self, cx: &Context<Self>) -> impl IntoElement {
+        let folder = self.session.read(cx).cwd();
+        let name = folder.file_name().map_or_else(
+            || folder.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let folder_icon = if self.folder_copied {
+            Icon::new(IconName::Check)
+        } else {
+            Icon::new(gpui_kit_assets::IconName::Folder)
+        };
+        let muted = cx.theme().muted_foreground;
+        let branch = self.branches.clone().map(|branches| {
+            let this = cx.weak_entity();
+            let label = branches
+                .current
+                .clone()
+                .unwrap_or_else(|| "Detached".into());
+            div().debug_selector(|| "branch".into()).child(
+                Button::new("branch")
+                    .ghost()
+                    .xsmall()
+                    .text_color(muted)
+                    .icon(Icon::new(gpui_kit_assets::IconName::GitBranch))
+                    .label(label)
+                    .tooltip("Switch branch")
+                    .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                        let menu = menu.max_h(px(400.)).scrollable(true);
+                        branches.all.iter().fold(menu, |menu, branch| {
+                            let (this, name) = (this.clone(), branch.clone());
+                            let current = branches.current.as_ref() == Some(branch);
+                            menu.item(
+                                PopupMenuItem::new(branch.clone())
+                                    .checked(current)
+                                    .on_click(move |_, _, cx| {
+                                        if !current {
+                                            this.update(cx, |this, cx| {
+                                                this.switch_branch(name.clone(), cx);
+                                            })
+                                            .ok();
+                                        }
+                                    }),
+                            )
+                        })
+                    }),
+            )
+        });
+        h_flex()
+            .debug_selector(|| "place".into())
+            .gap_1()
+            .px_1()
+            .pt_1()
+            .child(
+                div().debug_selector(|| "folder".into()).child(
+                    Button::new("folder")
+                        .ghost()
+                        .xsmall()
+                        .text_color(muted)
+                        .icon(folder_icon)
+                        .label(name)
+                        .tooltip(format!("Copy {}", folder.display()))
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_folder(cx))),
+                ),
+            )
+            .children(branch)
+    }
+
+    /// Puts a waiting message back in the input, to change and send it again.
+    fn edit_waiting(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(message) = self
+            .session
+            .update(cx, |session, cx| session.remove_waiting(index, cx))
+        else {
+            return;
+        };
+        self.text
+            .update(cx, |text, cx| text.set_value(message.text, window, cx));
+        self.images = message
+            .images
+            .into_iter()
+            .map(|image| {
+                let shown = picture(&image);
+                (image, shown)
+            })
+            .collect();
+        cx.notify();
+    }
+
     fn render_context(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
         let context = self.session.read(cx).context()?;
         let percent = context.percent()?.min(100.);
@@ -512,14 +833,21 @@ impl InputBar {
         let selector = id.to_string();
         let session = self.session.clone();
         let label = option.current_name().to_owned();
-        let tooltip = option.name.clone();
+        // The permission mode shows as a shield, which says its name on hover.
+        let (label, tooltip) = match option.kind {
+            OptionKind::Mode => (None, format!("{}: {label}", option.name)),
+            OptionKind::Model => (Some(label), option.name.clone()),
+        };
         let option = option.clone();
         div().debug_selector(move || selector).child(
             Button::new(id)
                 .ghost()
                 .xsmall()
                 .text_color(cx.theme().muted_foreground)
-                .label(label)
+                .when_some(label, |button, label| button.label(label))
+                .when(option.kind == OptionKind::Mode, |button| {
+                    button.icon(Icon::new(gpui_kit_assets::IconName::Shield))
+                })
                 .tooltip(tooltip)
                 .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
                     option.choices.iter().fold(
@@ -575,146 +903,147 @@ impl Render for InputBar {
             .map(|hint| hint.to_owned());
         let this = cx.weak_entity();
         let send_tooltip = if running {
-            "Send during this turn"
+            "Queue for after this turn"
         } else {
             "Send"
         };
 
-        v_flex()
-            .relative()
-            .debug_selector(|| "input-bar".into())
-            .m_3()
-            .p_2()
-            .gap_1()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius)
-            // While the list of files is open, it gets these keys before the text.
-            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
-                if this.select(false, cx) {
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
-                if this.select(true, cx) {
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
-                if !enter.shift && !enter.secondary && this.accept(window, cx) {
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                if this.accept(window, cx) {
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
-                if this.dismiss(cx) {
-                    cx.stop_propagation();
-                }
-            }))
-            .children(session.chat().queued().iter().map(|message| {
-                h_flex()
-                    .debug_selector(|| "queued".into())
-                    .gap_2()
-                    .px_2()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Queued")
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(message.message.text.clone()),
-                    )
-                    .children(
-                        (!message.message.images.is_empty())
-                            .then(|| Icon::new(gpui_kit_assets::IconName::Paperclip).xsmall()),
-                    )
-            }))
-            .when(!self.images.is_empty(), |bar| {
-                bar.child(self.render_images(cx))
-            })
-            .children(self.problem.clone().map(|problem| {
-                div()
-                    .debug_selector(|| "attach-problem".into())
-                    .px_2()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(problem)
-            }))
-            .child(
-                Textarea::new(&self.text)
-                    .appearance(false)
-                    .on_paste(move |item, window, cx| {
+        let theme = cx.theme();
+        let (modes, models): (Vec<_>, Vec<_>) = session
+            .options()
+            .iter()
+            .partition(|option| option.kind == OptionKind::Mode);
+        let round = |button: Button| button.small().rounded(ButtonRounded::Size(px(999.)));
+        let card =
+            v_flex()
+                .relative()
+                .p_2()
+                .gap_1()
+                .border_1()
+                .border_color(theme.border)
+                .rounded(px(CARD_RADIUS))
+                .bg(theme.background)
+                // While the list of files is open, it gets these keys before the text.
+                .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                    if this.select(false, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                    if this.select(true, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
+                    if !enter.shift && !enter.secondary && this.accept(window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                    if this.accept(window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                    if this.dismiss(cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .when(!self.images.is_empty(), |bar| {
+                    bar.child(self.render_images(cx))
+                })
+                .children(self.problem.clone().map(|problem| {
+                    div()
+                        .debug_selector(|| "attach-problem".into())
+                        .px_2()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(problem)
+                }))
+                .child(Textarea::new(&self.text).appearance(false).on_paste(
+                    move |item, window, cx| {
                         this.update(cx, |this, cx| this.paste(item, window, cx))
                             .unwrap_or(false)
-                    }),
-            )
-            .children(hint.map(|hint| {
-                div()
-                    .debug_selector(|| "command-hint".into())
-                    .px_2()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(hint)
-            }))
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        div().debug_selector(|| "attach".into()).child(
-                            Button::new("attach")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(gpui_kit_assets::IconName::Paperclip))
-                                .tooltip("Attach images or mention files")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.pick_files(window, cx);
-                                })),
-                        ),
-                    )
-                    .children(
-                        session
-                            .options()
-                            .iter()
-                            .map(|option| self.render_option(option, cx)),
-                    )
-                    .child(div().flex_1())
-                    .children(self.render_context(cx))
-                    .when(running, |bar| {
-                        bar.child(
-                            div().debug_selector(|| "stop".into()).child(
-                                Button::new("stop")
-                                    .small()
-                                    .icon(IconName::Square)
-                                    .tooltip("Stop this turn")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.session.read(cx).stop();
+                    },
+                ))
+                .children(hint.map(|hint| {
+                    div()
+                        .debug_selector(|| "command-hint".into())
+                        .px_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(hint)
+                }))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            div().debug_selector(|| "attach".into()).child(
+                                Button::new("attach")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .tooltip("Attach images or mention files")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_files(window, cx);
                                     })),
                             ),
                         )
-                    })
-                    .child(
-                        div().debug_selector(|| "send".into()).child(
-                            Button::new("send")
-                                .primary()
-                                .small()
-                                .icon(IconName::ArrowUp)
-                                .tooltip(send_tooltip)
-                                .disabled(empty || !self.is_usable(cx))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit(window, cx);
-                                })),
-                        ),
-                    ),
-            )
-            .when_some(
-                self.list.as_ref().filter(|list| list.len() > 0),
-                |bar, list| bar.child(self.render_list(list, cx)),
-            )
+                        .children(
+                            modes
+                                .into_iter()
+                                .map(|option| self.render_option(option, cx)),
+                        )
+                        .child(div().flex_1())
+                        .children(
+                            models
+                                .into_iter()
+                                .map(|option| self.render_option(option, cx)),
+                        )
+                        .children(self.render_context(cx))
+                        .when(running, |bar| {
+                            bar.child(Spinner::new().small().color(theme.muted_foreground))
+                        })
+                        // While a turn runs, the button stops it until there is a message to queue.
+                        .map(|bar| {
+                            if running && empty {
+                                bar.child(
+                                    div().debug_selector(|| "stop".into()).child(
+                                        round(Button::new("stop"))
+                                            .icon(IconName::Square)
+                                            .tooltip("Stop this turn")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.session.read(cx).stop();
+                                            })),
+                                    ),
+                                )
+                            } else {
+                                bar.child(
+                                    div().debug_selector(|| "send".into()).child(
+                                        round(Button::new("send"))
+                                            .primary()
+                                            .icon(IconName::ArrowUp)
+                                            .tooltip(send_tooltip)
+                                            .disabled(empty || !self.is_usable(cx))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit(window, cx);
+                                            })),
+                                    ),
+                                )
+                            }
+                        }),
+                )
+                .when_some(
+                    self.list.as_ref().filter(|list| list.len() > 0),
+                    |bar, list| bar.child(self.render_list(list, cx)),
+                );
+
+        v_flex()
+            .debug_selector(|| "input-bar".into())
+            .m_3()
+            .children(self.render_queue(cx))
+            .child(card)
+            .child(self.render_place(cx))
     }
 }
 
@@ -874,6 +1203,112 @@ mod tests {
         cx.simulate_input("@gam");
         settle(cx);
         assert!(cx.debug_bounds("mention-0").is_some());
+    }
+
+    /// Opens the menu at `selector` and picks its item at `position`.
+    fn pick(
+        harness: &Harness,
+        cx: &mut VisualTestContext,
+        selector: &'static str,
+        position: usize,
+    ) {
+        click(cx, selector);
+        for _ in 0..=position {
+            harness.keys("down", cx);
+        }
+        harness.keys("enter", cx);
+    }
+
+    #[gpui::test]
+    fn copies_the_folder_and_switches_the_branch(cx: &mut TestAppContext) {
+        let (harness, cx) = open(cx);
+        let folder = harness.folder.path();
+        click(cx, "folder");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied, Some(folder.display().to_string()));
+        assert!(cx.debug_bounds("branch").is_none(), "not a repository");
+
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                .arg(folder)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(done.success(), "{args:?}");
+        };
+        git(&["init", "--quiet", "--initial-branch=main"]);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "one"]);
+        git(&["branch", "feature"]);
+        let started = Event::Chat(Update::PromptSent("hi".into()));
+        harness.send(started, cx);
+        wait(cx, || git::branches(folder).ok().flatten().is_some());
+        settle_until(cx, "branch");
+
+        pick(&harness, cx, "branch", 0);
+        wait(cx, || {
+            let branches = git::branches(folder).ok().flatten();
+            branches.and_then(|it| it.current).as_deref() == Some("feature")
+        });
+    }
+
+    /// Lets the background work run until `done`.
+    fn wait(cx: &mut VisualTestContext, mut done: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("timed out");
+    }
+
+    fn settle_until(cx: &mut VisualTestContext, selector: &'static str) {
+        for _ in 0..200 {
+            settle(cx);
+            if cx.debug_bounds(selector).is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("no {selector}");
+    }
+
+    #[gpui::test]
+    fn manages_the_messages_that_wait_for_the_turn(cx: &mut TestAppContext) {
+        let (mut harness, cx) = open(cx);
+        let opened = Event::Opened {
+            session_id: "s".into(),
+        };
+        harness.send(opened, cx);
+        harness.send(Event::Chat(Update::PromptSent("go".into())), cx);
+        for text in ["a", "b", "c"] {
+            cx.simulate_input(text);
+            harness.keys("enter", cx);
+        }
+        assert_eq!(harness.command(), None);
+        assert!(cx.debug_bounds("waiting-2").is_some());
+
+        // Edit, Move up, Move down, Delete; a disabled item is skipped.
+        pick(&harness, cx, "waiting-menu-0", 2);
+        click(cx, "steer-0");
+        assert_eq!(harness.command(), Some(Command::Prompt("b".into())));
+
+        // The queue folds to its header.
+        click(cx, "queue-toggle");
+        assert!(cx.debug_bounds("waiting-0").is_none());
+        click(cx, "queue-toggle");
+
+        pick(&harness, cx, "waiting-menu-0", 0);
+        assert_eq!(harness.text(cx), "c");
+        assert!(cx.debug_bounds("waiting-0").is_none());
+        harness.keys("enter", cx);
+        assert!(cx.debug_bounds("waiting-0").is_some());
+
+        harness.send(Event::Chat(Update::TurnEnded(TurnEnd::Done)), cx);
+        assert_eq!(harness.command(), Some(Command::Prompt("c".into())));
+        assert!(cx.debug_bounds("waiting-0").is_none());
     }
 
     #[gpui::test]

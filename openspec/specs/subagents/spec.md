@@ -7,11 +7,19 @@ Lets the user manage Claude Code subagent definitions (user and project scope) a
 ## Requirements
 
 ### Requirement: List subagent definitions
-The system SHALL list subagent definitions from the user scope (`~/.claude/agents/*.md`) and from the active project's scope (`<project>/.claude/agents/*.md`), showing name, description, scope and model.
+The system SHALL list subagent definitions in the settings, showing name, description, scope and model: those of the user scope (`~/.claude/agents/*.md`) on a Subagents page, and those of the project that shows (`<project>/.claude/agents/*.md`) on a page of that project, named after it.
 
-#### Scenario: Both scopes
-- **WHEN** the user opens the Subagents view with a project active
-- **THEN** user-scope and project-scope definitions are listed, grouped by scope
+#### Scenario: User scope
+- **WHEN** the user opens the Subagents page of the settings
+- **THEN** the user-scope definitions are listed
+
+#### Scenario: Project scope
+- **WHEN** the user opens the settings page of the project that shows
+- **THEN** its project-scope definitions are listed
+
+#### Scenario: No project
+- **WHEN** no project shows
+- **THEN** the settings have no project page
 
 #### Scenario: Malformed file
 - **WHEN** a definition file has invalid or missing frontmatter

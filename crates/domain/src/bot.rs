@@ -2,7 +2,7 @@
 //!
 //! Saving one checks that its folder exists, which is this module's only I/O.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::state::{AppState, Bot, Owner, Tab};
 
@@ -124,6 +124,19 @@ impl AppState {
     }
 }
 
+/// The folder that a bot named `name` gets unless the user picks another,
+/// such as `<home>/claude-ui/bots/brave-otter`. `None` for a name without
+/// letters or digits.
+pub fn default_folder(home: &Path, name: &str) -> Option<PathBuf> {
+    let slug = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join("-");
+    (!slug.is_empty()).then(|| home.join("claude-ui").join("bots").join(slug))
+}
+
 /// An id that none of `used` has, such as `bot-3`.
 pub(crate) fn next_id<'a>(kind: &str, used: impl Iterator<Item = &'a str>) -> String {
     let highest = used
@@ -149,6 +162,16 @@ mod tests {
             role_prompt: "\nWrite.\nMore".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_default_folder_follows_the_name() {
+        let home = Path::new("home");
+        assert_eq!(
+            default_folder(home, " Brave  Otter!"),
+            Some(home.join("claude-ui").join("bots").join("brave-otter"))
+        );
+        assert_eq!(default_folder(home, " ?! "), None);
     }
 
     #[test]
