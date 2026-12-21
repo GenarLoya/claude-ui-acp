@@ -542,16 +542,17 @@ fn each_project_and_bot_runs_claude_in_its_account(cx: &mut TestAppContext) {
             }
             let settings = &mut state.settings;
             let work = settings
-                .save_account(None, "Work", "/cfg/work".into())
+                .save_account(None, "Work", root.join("cfg/work"))
                 .unwrap();
             let home = settings
-                .save_account(None, "Home", "/cfg/home".into())
+                .save_account(None, "Home", root.join("cfg/home"))
                 .unwrap();
             settings.set_default_account(Some(work));
             state.set_account(&Owner::Project(root.join("home")), Some(home));
         },
         cx,
     );
+    let cfg = app.folder.path().join("cfg");
     let account = |launch: &Launch| launch.account.clone();
     // Each account lists its own history.
     let mut listed: Vec<_> = (app.claude.listed.borrow().iter())
@@ -560,7 +561,7 @@ fn each_project_and_bot_runs_claude_in_its_account(cx: &mut TestAppContext) {
     listed.sort();
     assert_eq!(
         listed,
-        [(Some("/cfg/home".into()), 1), (Some("/cfg/work".into()), 1)]
+        [(Some(cfg.join("home")), 1), (Some(cfg.join("work")), 1)]
     );
 
     app.click("new-session-work");
@@ -568,10 +569,10 @@ fn each_project_and_bot_runs_claude_in_its_account(cx: &mut TestAppContext) {
     let opened = app.claude.opened.borrow();
     assert_eq!(
         account(&opened[0].launch),
-        Some("/cfg/work".into()),
+        Some(cfg.join("work")),
         "the default"
     );
-    assert_eq!(account(&opened[1].launch), Some("/cfg/home".into()));
+    assert_eq!(account(&opened[1].launch), Some(cfg.join("home")));
 }
 
 #[gpui::test]
@@ -1779,17 +1780,44 @@ fn accounts_are_added_in_the_settings_and_chosen_per_bot(cx: &mut TestAppContext
         };
         state.save_bot(None, draft).unwrap();
     };
-    let mut app = Fixture::with(folder(), FakeClaude::default(), with_bot, cx);
+    let with_skill = |state: &mut AppState, folder: &Path| {
+        let skill = folder.join("home/.claude/skills/mine");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), "mine").unwrap();
+        fs::write(folder.join("home/.claude/.credentials.json"), "personal").unwrap();
+        with_bot(state, folder);
+    };
+    let mut app = Fixture::with(folder(), FakeClaude::default(), with_skill, cx);
+    // A folder that another app made, such as Orca.
+    let orca = app.folder.path().join("orca/home");
+    fs::create_dir_all(&orca).unwrap();
+    fs::write(orca.join(".credentials.json"), "work").unwrap();
     app.click("settings");
     app.click("settings-Accounts");
     app.click("add-account");
     assert!(app.shows("account-error"), "it needs a name");
-    for (name, folder) in [("Work", "/cfg/work"), ("Home", "/cfg/home")] {
+    // Work gets a folder of the app's; Home is the other app's.
+    for (name, folder) in [("Work", ""), ("Home", orca.to_str().unwrap())] {
         app.fill("Name", name);
         app.fill("Folder", folder);
         app.click("add-account");
     }
     assert!(app.shows("account-Work") && app.shows("account-Home"));
+    let work = app.folder.path().join("state/accounts/account-1");
+    assert_eq!(app.saved().settings.accounts[0].folder, work);
+    // Only the login differs: the skills are those of ~/.claude.
+    for folder in [&work, &orca] {
+        let skill = fs::read_to_string(folder.join("skills/mine/SKILL.md")).unwrap();
+        assert_eq!(skill, "mine");
+    }
+    assert!(
+        !work.join(".credentials.json").exists(),
+        "it logs in on its own"
+    );
+    assert_eq!(
+        fs::read_to_string(orca.join(".credentials.json")).unwrap(),
+        "work"
+    );
     app.click("default-account-Work");
     let settings = app.saved().settings;
     assert_eq!(settings.accounts.len(), 2);
@@ -1805,7 +1833,7 @@ fn accounts_are_added_in_the_settings_and_chosen_per_bot(cx: &mut TestAppContext
     app.click("bot-menu-Notes");
     app.pick_item(0);
     let opened = app.claude.opened.borrow();
-    assert_eq!(opened[0].launch.account, Some("/cfg/home".into()));
+    assert_eq!(opened[0].launch.account, Some(orca.clone()));
     drop(opened);
 
     // Removing it takes the bot back to the default.

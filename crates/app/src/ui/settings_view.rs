@@ -1,6 +1,6 @@
 //! The pages of the Settings section. Each change applies at once.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use domain::state::{Appearance, Settings, SettingsPage, ThemeChoice};
 use gpui::{
@@ -38,6 +38,8 @@ pub struct SettingsView {
     account_name: Entity<InputState>,
     account_folder: Entity<InputState>,
     account_error: Option<SharedString>,
+    /// Where the folders of the accounts go that the app makes.
+    accounts_root: Option<PathBuf>,
     /// The subagents of the user, and of the project that shows.
     user_agents: Entity<AgentsPanel>,
     project_agents: Entity<AgentsPanel>,
@@ -59,6 +61,7 @@ impl SettingsView {
         settings: Settings,
         page: SettingsPage,
         [user_agents, project_agents]: [Entity<AgentsPanel>; 2],
+        accounts_root: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -158,7 +161,7 @@ impl SettingsView {
         let account_name = cx.new(|cx| InputState::new(window, cx).placeholder("Work"));
         let account_folder = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("A folder for its login, such as ~/.claude-work")
+                .placeholder("Empty for a new one, or a folder that Orca made")
         });
         Self {
             settings,
@@ -167,6 +170,7 @@ impl SettingsView {
             account_name,
             account_folder,
             account_error: None,
+            accounts_root,
             user_agents,
             project_agents,
             font,
@@ -182,7 +186,11 @@ impl SettingsView {
     fn add_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.account_name.read(cx).value().to_string();
         let folder = self.account_folder.read(cx).value().trim().to_owned();
-        match self.settings.save_account(None, &name, folder.into()) {
+        let folder = match (folder.is_empty(), &self.accounts_root) {
+            (true, Some(root)) => root.join(self.settings.next_account_id()),
+            _ => PathBuf::from(folder),
+        };
+        match self.settings.save_account(None, &name, folder) {
             Ok(_) => {
                 self.account_error = None;
                 for input in [&self.account_name, &self.account_folder] {
@@ -297,8 +305,9 @@ impl SettingsView {
                     ),
             )
             .child(muted(
-                "Each account keeps its login, history and settings in its folder. A new \
-                 folder asks to log in in the chat.",
+                "An account only changes the login: skills, agents, commands, plugins, \
+                 settings and history stay those of ~/.claude. A new account asks to log in \
+                 in the chat.",
             ))
             .into_any_element()
     }

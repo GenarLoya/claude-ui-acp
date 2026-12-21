@@ -1,5 +1,6 @@
-//! Claude accounts: each is a folder of Claude Code's own configuration, with
-//! its login, history and settings. Projects and bots choose one.
+//! Claude accounts: each is a folder of Claude Code's configuration with its
+//! own login, which shares the rest with `~/.claude`. Projects and bots
+//! choose one.
 
 use std::path::PathBuf;
 
@@ -51,13 +52,18 @@ impl Settings {
             account.folder = folder;
             return Ok(account.id.clone());
         }
-        let id = next_id("account", accounts.iter().map(|a| a.id.as_str()));
-        accounts.push(Account {
+        let id = self.next_account_id();
+        self.accounts.push(Account {
             id: id.clone(),
             name: name.to_owned(),
             folder,
         });
         Ok(id)
+    }
+
+    /// The id that the next account gets, such as `account-2`.
+    pub fn next_account_id(&self) -> String {
+        next_id("account", self.accounts.iter().map(|a| a.id.as_str()))
     }
 
     /// Removes the account, also as the default. Its folder stays.

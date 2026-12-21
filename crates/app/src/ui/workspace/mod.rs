@@ -45,6 +45,7 @@ use crate::{
     adapters::{
         acp::{Features, PastSession},
         notifier::Notifier,
+        profile,
     },
     claude::{Claude, Launch},
     session::Session,
@@ -192,13 +193,18 @@ impl Workspace {
         let agents = cx.new(|cx| AgentsPanel::new(None, cx));
         let (settings, page) = (state.settings.clone(), state.layout.settings_page);
         let pages = [user_agents.clone(), agents.clone()];
-        let settings = cx.new(|cx| SettingsView::new(settings, page, pages, window, cx));
+        let accounts_root = (services.state_path.as_ref())
+            .and_then(|path| path.parent())
+            .map(|folder| folder.join("accounts"));
+        let settings =
+            cx.new(|cx| SettingsView::new(settings, page, pages, accounts_root, window, cx));
         let subscriptions = [
             cx.subscribe(&settings, |this, _, SettingsChanged(settings), cx| {
                 let accounts = this.state.settings.accounts.clone();
                 this.state.set_settings(settings.clone());
                 // Projects and bots of a changed account list its history.
                 if this.state.settings.accounts != accounts {
+                    this.prepare_accounts(cx);
                     this.read_past_sessions(this.known_owners(), cx);
                 }
                 this.save(cx);
@@ -247,6 +253,7 @@ impl Workspace {
             _subscriptions: subscriptions,
         };
         this.check_folders();
+        this.prepare_accounts(cx);
         this.read_past_sessions(this.known_owners(), cx);
         this.tab_changed(window, cx);
         this.start_clock(window, cx);
@@ -292,6 +299,27 @@ impl Workspace {
                 });
             // The toasts live in the root, which may not be updated while it renders.
             window.defer(cx, move |window, cx| window.push_notification(toast, cx));
+        }
+    }
+
+    /// Links what `~/.claude` has into the folder of each account, also what
+    /// it got since the last time, so only the login differs.
+    fn prepare_accounts(&mut self, cx: &mut Context<Self>) {
+        let Some(home) = &self.services.home else {
+            return;
+        };
+        let shared = profile::shared(home);
+        let failed: Vec<_> = (self.state.settings.accounts.iter())
+            .filter_map(|account| {
+                let error = profile::prepare(&account.folder, &shared).err()?;
+                Some(format!(
+                    "Cannot set up the account {}: {error}",
+                    account.name
+                ))
+            })
+            .collect();
+        for message in failed {
+            self.notice(message, cx);
         }
     }
 

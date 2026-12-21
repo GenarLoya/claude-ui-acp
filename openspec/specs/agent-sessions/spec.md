@@ -209,7 +209,7 @@ The chat SHALL show the agent's notices about the session apart from the convers
 - **THEN** it disappears, and the conversation does not change
 
 ### Requirement: Claude accounts
-Each project and bot SHALL run Claude Code in a Claude account: its own, else the default account, else the one Claude Code uses on its own. An account SHALL be a folder of Claude Code's configuration, which the app passes as `CLAUDE_CONFIG_DIR` when it starts the adapter to open, resume, list, rename or delete sessions. The login command that a chat shows SHALL use the same account.
+Each project and bot SHALL run Claude Code in a Claude account: its own, else the default account, else the one Claude Code uses on its own. An account SHALL only change the login: its folder SHALL link everything of `~/.claude` (skills, agents, commands, plugins, settings, history…) except the login and the caches of its organization, as Orca's profiles do, and the app SHALL link what `~/.claude` gets later when it starts or the accounts change. An empty folder SHALL give the account one that the app makes; a folder that Orca made SHALL work as it is. The app passes the folder as `CLAUDE_CONFIG_DIR` when it starts the adapter to open, resume, list, rename or delete sessions. The login command that a chat shows SHALL use the same account.
 
 #### Scenario: A project with its own account
 - **WHEN** the default account is Work and the project "home" uses the account Home
@@ -218,3 +218,7 @@ Each project and bot SHALL run Claude Code in a Claude account: its own, else th
 #### Scenario: Manage accounts
 - **WHEN** the user adds the accounts Work and Home on the Accounts page of the settings, makes Work the default, and picks Home in a bot's menu
 - **THEN** the bot's new chats run in Home; removing Home takes the bot back to Work, and the folder of Home stays on disk
+
+#### Scenario: Only the login changes
+- **WHEN** the user adds the account Work without a folder
+- **THEN** the app makes its folder, and a chat in Work has the skills, agents and settings of `~/.claude` but asks to log in to Work
