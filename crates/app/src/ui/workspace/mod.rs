@@ -195,7 +195,12 @@ impl Workspace {
         let settings = cx.new(|cx| SettingsView::new(settings, page, pages, window, cx));
         let subscriptions = [
             cx.subscribe(&settings, |this, _, SettingsChanged(settings), cx| {
-                this.state.settings = settings.clone();
+                let accounts = this.state.settings.accounts.clone();
+                this.state.set_settings(settings.clone());
+                // Projects and bots of a changed account list its history.
+                if this.state.settings.accounts != accounts {
+                    this.read_past_sessions(this.known_owners(), cx);
+                }
                 this.save(cx);
             }),
             Self::follow_agents(&user_agents, window, cx),

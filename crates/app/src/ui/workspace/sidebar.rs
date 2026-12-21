@@ -30,10 +30,11 @@ use super::Workspace;
 use crate::claude::Launch;
 use crate::ui::settings_view::title;
 
-const PAGES: [SettingsPage; 4] = [
+const PAGES: [SettingsPage; 5] = [
     SettingsPage::Appearance,
     SettingsPage::Notifications,
     SettingsPage::ClaudeCode,
+    SettingsPage::Accounts,
     SettingsPage::Subagents,
 ];
 
@@ -366,6 +367,60 @@ impl Workspace {
         }
     }
 
+    /// The accounts to choose from, for the menus of projects and bots. None
+    /// shows until the user adds an account.
+    fn account_items(
+        &self,
+        owner: Owner,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu) -> PopupMenu + Clone + use<> {
+        let this = cx.weak_entity();
+        let chosen = self.state.chosen_account(&owner).map(str::to_owned);
+        let default = (self.state.settings.default_account.as_deref())
+            .and_then(|id| self.state.settings.account(id))
+            .map_or("Claude Code's own".to_owned(), |account| {
+                account.name.clone()
+            });
+        let choices: Vec<(Option<String>, String)> =
+            std::iter::once((None, format!("Default ({default})")))
+                .chain(
+                    (self.state.settings.accounts.iter())
+                        .map(|account| (Some(account.id.clone()), account.name.clone())),
+                )
+                .collect();
+        let has_accounts = choices.len() > 1;
+        move |menu| {
+            if !has_accounts {
+                return menu;
+            }
+            let menu = menu.separator().label("Account");
+            choices
+                .iter()
+                .fold(menu, |menu, (id, label)| {
+                    let (this, owner, id) = (this.clone(), owner.clone(), id.clone());
+                    menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(id == chosen)
+                            .on_click(move |_, _, cx| {
+                                // The window is closing if this fails.
+                                let _ = this.update(cx, |this, cx| {
+                                    this.choose_account(&owner, id.clone(), cx);
+                                });
+                            }),
+                    )
+                })
+                .separator()
+        }
+    }
+
+    /// Makes `owner` use `account`. Its open sessions keep theirs.
+    fn choose_account(&mut self, owner: &Owner, account: Option<String>, cx: &mut Context<Self>) {
+        self.state.set_account(owner, account);
+        self.read_past_sessions(vec![owner.clone()], cx);
+        self.save(cx);
+        cx.notify();
+    }
+
     fn render_project(&self, project: &Project, cx: &Context<Self>) -> impl IntoElement {
         let owner = Owner::Project(project.path.clone());
         let name = project.name();
@@ -380,7 +435,13 @@ impl Workspace {
         let open = !self.collapsed.contains(&owner);
         let selected = self.active_folder().as_ref() == Some(&project.path);
         let muted_color = cx.theme().muted_foreground;
-        let mute = self.mute_item(owner.clone(), project.muted, cx);
+        let mute = {
+            let (accounts, mute) = (
+                self.account_items(owner.clone(), cx),
+                self.mute_item(owner.clone(), project.muted, cx),
+            );
+            move |menu| mute(accounts(menu))
+        };
         let (this, menu_project) = (cx.weak_entity(), project.clone());
         let (clicked, started, removed) = (owner.clone(), owner.clone(), project.clone());
         let path = project.path.clone();
@@ -588,7 +649,13 @@ impl Workspace {
             .collect();
         let unfolded = self.unfolded.contains(&owner);
         let (older_count, older_owner) = (older.len(), owner.clone());
-        let mute = self.mute_item(owner.clone(), bot.muted, cx);
+        let mute = {
+            let (accounts, mute) = (
+                self.account_items(owner.clone(), cx),
+                self.mute_item(owner.clone(), bot.muted, cx),
+            );
+            move |menu| mute(accounts(menu))
+        };
         let current = bot.primary_session.as_ref();
         let current = current.map(|id| self.session_items(&owner, id, cx));
         let this = cx.weak_entity();

@@ -540,13 +540,14 @@ fn each_project_and_bot_runs_claude_in_its_account(cx: &mut TestAppContext) {
                 fs::create_dir_all(root.join(name)).unwrap();
                 state.add_project(&root.join(name));
             }
-            let work = state
+            let settings = &mut state.settings;
+            let work = settings
                 .save_account(None, "Work", "/cfg/work".into())
                 .unwrap();
-            let home = state
+            let home = settings
                 .save_account(None, "Home", "/cfg/home".into())
                 .unwrap();
-            state.set_default_account(Some(work));
+            settings.set_default_account(Some(work));
             state.set_account(&Owner::Project(root.join("home")), Some(home));
         },
         cx,
@@ -1765,6 +1766,55 @@ fn forks_a_session_into_a_tab_of_its_own(cx: &mut TestAppContext) {
     let tabs = app.saved().layout.tabs;
     assert!(matches!(&tabs[1], Tab::Chat { session_id, .. } if session_id == "f1"));
     assert!(app.toasts().is_empty());
+}
+
+#[gpui::test]
+fn accounts_are_added_in_the_settings_and_chosen_per_bot(cx: &mut TestAppContext) {
+    let with_bot = |state: &mut AppState, folder: &Path| {
+        let draft = domain::bot::BotDraft {
+            name: "Notes".into(),
+            folder: folder.into(),
+            role_prompt: "Role".into(),
+            ..Default::default()
+        };
+        state.save_bot(None, draft).unwrap();
+    };
+    let mut app = Fixture::with(folder(), FakeClaude::default(), with_bot, cx);
+    app.click("settings");
+    app.click("settings-Accounts");
+    app.click("add-account");
+    assert!(app.shows("account-error"), "it needs a name");
+    for (name, folder) in [("Work", "/cfg/work"), ("Home", "/cfg/home")] {
+        app.fill("Name", name);
+        app.fill("Folder", folder);
+        app.click("add-account");
+    }
+    assert!(app.shows("account-Work") && app.shows("account-Home"));
+    app.click("default-account-Work");
+    let settings = app.saved().settings;
+    assert_eq!(settings.accounts.len(), 2);
+    assert_eq!(settings.default_account.as_deref(), Some("account-1"));
+
+    // The bot's menu: after "New chat", "Edit bot…" and the default.
+    app.click("left-Bots");
+    app.click("bot-menu-Notes");
+    app.pick_item(4);
+    let bot = Owner::Bot("bot-1".into());
+    let saved = app.saved();
+    assert_eq!(saved.chosen_account(&bot), Some("account-2"));
+    app.click("bot-menu-Notes");
+    app.pick_item(0);
+    let opened = app.claude.opened.borrow();
+    assert_eq!(opened[0].launch.account, Some("/cfg/home".into()));
+    drop(opened);
+
+    // Removing it takes the bot back to the default.
+    app.click("settings");
+    app.click("settings-Accounts");
+    app.click("remove-account-2");
+    let saved = app.saved();
+    assert_eq!(saved.chosen_account(&bot), None);
+    assert_eq!(saved.account_of(&bot).unwrap().name, "Work");
 }
 
 #[gpui::test]

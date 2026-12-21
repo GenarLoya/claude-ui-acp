@@ -34,6 +34,10 @@ pub struct SettingsView {
     settings: Settings,
     page: SettingsPage,
     adapter: Entity<InputState>,
+    /// The account that the user adds.
+    account_name: Entity<InputState>,
+    account_folder: Entity<InputState>,
+    account_error: Option<SharedString>,
     /// The subagents of the user, and of the project that shows.
     user_agents: Entity<AgentsPanel>,
     project_agents: Entity<AgentsPanel>,
@@ -151,10 +155,18 @@ impl SettingsView {
             follow(&font_size, size_choice, cx),
             follow(&mono_font_size, mono_size_choice, cx),
         ];
+        let account_name = cx.new(|cx| InputState::new(window, cx).placeholder("Work"));
+        let account_folder = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("A folder for its login, such as ~/.claude-work")
+        });
         Self {
             settings,
             page,
             adapter,
+            account_name,
+            account_folder,
+            account_error: None,
             user_agents,
             project_agents,
             font,
@@ -165,6 +177,130 @@ impl SettingsView {
             dark_theme,
             _subscriptions,
         }
+    }
+
+    fn add_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.account_name.read(cx).value().to_string();
+        let folder = self.account_folder.read(cx).value().trim().to_owned();
+        match self.settings.save_account(None, &name, folder.into()) {
+            Ok(_) => {
+                self.account_error = None;
+                for input in [&self.account_name, &self.account_folder] {
+                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                self.changed(cx);
+            }
+            Err(error) => {
+                self.account_error = Some(error.to_string().into());
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_accounts(&self, cx: &Context<Self>) -> AnyElement {
+        let settings = &self.settings;
+        let choice = |id: Option<String>, label: SharedString| {
+            let selected = settings.default_account == id;
+            let selector = format!("default-account-{label}");
+            div().debug_selector(move || selector).child(
+                Button::new(SharedString::from(format!("default-account-{label}")))
+                    .label(label)
+                    .small()
+                    .map(|button| match selected {
+                        true => button.selected(true),
+                        false => button.ghost(),
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.set_default_account(id.clone());
+                        this.changed(cx);
+                    })),
+            )
+        };
+        let defaults = std::iter::once(choice(None, "Claude Code's own".into())).chain(
+            (settings.accounts.iter())
+                .map(|account| choice(Some(account.id.clone()), account.name.clone().into())),
+        );
+        let rows = settings.accounts.iter().map(|account| {
+            let id = account.id.clone();
+            h_flex()
+                .debug_selector({
+                    let name = account.name.clone();
+                    move || format!("account-{name}")
+                })
+                .gap_2()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(account.name.clone())
+                        .child(
+                            div()
+                                .text_xs()
+                                .truncate()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(account.folder.display().to_string()),
+                        ),
+                )
+                .child({
+                    let selector = format!("remove-{id}");
+                    div().debug_selector(move || selector).child(
+                        Button::new(SharedString::from(format!("remove-{id}")))
+                            .label("Remove")
+                            .small()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.remove_account(&id);
+                                this.changed(cx);
+                            })),
+                    )
+                })
+        });
+        let muted = |text: &'static str| {
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+        };
+        v_flex()
+            .gap_4()
+            .child(field(
+                "Default account",
+                h_flex().flex_wrap().gap_1().children(defaults),
+                cx,
+            ))
+            .child(muted(
+                "Projects and bots use the default account unless they choose another in \
+                 their menu. Open sessions keep the account that they started with.",
+            ))
+            .child(v_flex().gap_2().children(rows))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(field("Name", Input::new(&self.account_name), cx))
+                    .child(field("Folder", Input::new(&self.account_folder), cx))
+                    .children(self.account_error.clone().map(|error| {
+                        div()
+                            .debug_selector(|| "account-error".into())
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child(error)
+                    }))
+                    .child(
+                        div().debug_selector(|| "add-account".into()).child(
+                            Button::new("add-account")
+                                .label("Add account")
+                                .small()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_account(window, cx);
+                                })),
+                        ),
+                    ),
+            )
+            .child(muted(
+                "Each account keeps its login, history and settings in its folder. A new \
+                 folder asks to log in in the chat.",
+            ))
+            .into_any_element()
     }
 
     fn change_appearance(&mut self, edit: impl FnOnce(&mut Appearance), cx: &mut Context<Self>) {
@@ -345,6 +481,7 @@ pub fn title(page: SettingsPage) -> &'static str {
         SettingsPage::Appearance => "Appearance",
         SettingsPage::Notifications => "Notifications",
         SettingsPage::ClaudeCode => "Claude Code",
+        SettingsPage::Accounts => "Accounts",
         SettingsPage::Subagents => "Subagents",
         SettingsPage::Project => "Project",
     }
@@ -370,6 +507,7 @@ impl Render for SettingsView {
             SettingsPage::Appearance => self.render_appearance(cx),
             SettingsPage::Notifications => self.render_notifications(cx),
             SettingsPage::ClaudeCode => self.render_claude_code(cx),
+            SettingsPage::Accounts => self.render_accounts(cx),
             SettingsPage::Subagents => div()
                 .debug_selector(|| "user-agents".into())
                 .child(self.user_agents.clone())

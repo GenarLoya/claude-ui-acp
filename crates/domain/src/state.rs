@@ -245,6 +245,7 @@ pub enum SettingsPage {
     Appearance,
     Notifications,
     ClaudeCode,
+    Accounts,
     /// The user's own subagents.
     Subagents,
     /// The settings of the project that shows; see [`Layout::project`].

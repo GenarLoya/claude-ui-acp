@@ -214,3 +214,7 @@ Each project and bot SHALL run Claude Code in a Claude account: its own, else th
 #### Scenario: A project with its own account
 - **WHEN** the default account is Work and the project "home" uses the account Home
 - **THEN** a new chat of "home" runs with Home's folder, a chat of any other project runs with Work's folder, and each account lists the past sessions of its own projects
+
+#### Scenario: Manage accounts
+- **WHEN** the user adds the accounts Work and Home on the Accounts page of the settings, makes Work the default, and picks Home in a bot's menu
+- **THEN** the bot's new chats run in Home; removing Home takes the bot back to Work, and the folder of Home stays on disk
