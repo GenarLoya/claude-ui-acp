@@ -194,6 +194,7 @@ impl<'a> Fixture<'a> {
     ) -> Self {
         cx.update(|cx| {
             gpui_component::init(cx);
+            crate::assets::load_themes(cx);
             bind_keys(cx);
         });
         // Changes on disk are reported by another thread.
@@ -2098,6 +2099,17 @@ fn the_appearance_changes_at_once_and_is_kept(cx: &mut TestAppContext) {
 
     app.click("theme-Dark");
     assert!(mode(&mut app).is_dark());
+
+    // A theme for the dark: the list, then the first after the default.
+    app.click("dark-theme");
+    app.keys("down");
+    app.keys("enter");
+    let saved = app.saved().settings.appearance.dark_theme;
+    assert_eq!(saved.as_deref(), Some("Adventure"));
+    let name = app
+        .cx
+        .update(|_, cx| Theme::global(cx).theme_name().clone());
+    assert_eq!(name, "Adventure");
 }
 
 #[gpui::test]

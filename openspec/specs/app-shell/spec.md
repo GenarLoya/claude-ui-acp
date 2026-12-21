@@ -66,11 +66,15 @@ The Settings icon SHALL show the settings like a section: the sidebar lists thei
 - **THEN** the section from before shows, with the file in a tab
 
 ### Requirement: Appearance
-The Appearance page of the settings SHALL let the user choose the theme (System, Light or Dark), the font of the interface and of code from the installed fonts, and their sizes. Each choice SHALL apply to the whole window at once and SHALL be kept across restarts. "Default" SHALL leave the interface in the system's font and code in the font that the app brings. A System theme SHALL follow the system when it turns light or dark.
+The Appearance page of the settings SHALL let the user choose the mode (System, Light or Dark), a theme for light and one for dark from the themes that the app brings, the font of the interface and of code from the installed fonts, and their sizes. Each choice SHALL apply to the whole window at once and SHALL be kept across restarts. "Default" SHALL leave the interface in the system's font and code in the font that the app brings. A System theme SHALL follow the system when it turns light or dark.
 
 #### Scenario: Choose a light theme
 - **WHEN** the user picks Light on the Appearance page
 - **THEN** the window turns light at once, and is light after a restart
+
+#### Scenario: Choose a dark theme
+- **WHEN** the user picks Tokyo Night as the dark theme while the mode is dark
+- **THEN** the window shows Tokyo Night at once, and whenever it is dark later
 
 #### Scenario: Choose the size of code
 - **WHEN** the user picks 11 as the size of the code font

@@ -29,6 +29,7 @@ fn main() {
         .run(move |cx| {
             gpui_component::init(cx);
             assets::use_mono_font(cx);
+            assets::load_themes(cx);
             appearance::apply(&state.settings.appearance, cx);
             workspace::bind_keys(cx);
             cx.on_window_closed(|cx, _| {

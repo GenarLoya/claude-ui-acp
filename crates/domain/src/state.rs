@@ -108,6 +108,9 @@ impl Default for Settings {
 #[serde(default)]
 pub struct Appearance {
     pub theme: ThemeChoice,
+    /// The themes for light and dark, by name; `None` is the default one.
+    pub light_theme: Option<String>,
+    pub dark_theme: Option<String>,
     /// The font of the interface; `None` is the system's.
     pub font: Option<String>,
     pub font_size: f32,
@@ -120,6 +123,8 @@ impl Default for Appearance {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::Dark,
+            light_theme: None,
+            dark_theme: None,
             font: None,
             font_size: 16.,
             mono_font: None,

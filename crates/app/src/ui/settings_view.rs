@@ -9,7 +9,7 @@ use gpui::{
     Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Selectable as _, Sizable as _,
+    ActiveTheme as _, Selectable as _, Sizable as _, ThemeMode,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -22,7 +22,7 @@ use gpui_component::{
 use super::{agents_panel::AgentsPanel, dialogs::field};
 use crate::appearance;
 
-/// The first choice of a font, which leaves it to the theme or the app.
+/// The first choice of a theme or font, which leaves it to the app.
 const DEFAULT_FONT: &str = "Default";
 
 type Choices = SelectState<SearchableVec<SharedString>>;
@@ -42,6 +42,9 @@ pub struct SettingsView {
     font_size: Entity<Choices>,
     mono_font: Entity<Choices>,
     mono_font_size: Entity<Choices>,
+    /// The themes that show in light and in dark.
+    light_theme: Entity<Choices>,
+    dark_theme: Entity<Choices>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -85,6 +88,23 @@ impl SettingsView {
                 .collect::<Vec<_>>()
         };
         let current = &settings.appearance;
+        let themes = |mode, cx: &Context<Self>| {
+            std::iter::once(DEFAULT_FONT.into())
+                .chain(appearance::themes(mode, cx))
+                .collect::<Vec<_>>()
+        };
+        let light_theme = choices(
+            themes(ThemeMode::Light, cx),
+            current.light_theme.as_deref().unwrap_or(DEFAULT_FONT),
+            window,
+            cx,
+        );
+        let dark_theme = choices(
+            themes(ThemeMode::Dark, cx),
+            current.dark_theme.as_deref().unwrap_or(DEFAULT_FONT),
+            window,
+            cx,
+        );
         let font = choices(
             fonts(),
             current.font.as_deref().unwrap_or(DEFAULT_FONT),
@@ -104,6 +124,12 @@ impl SettingsView {
             window,
             cx,
         );
+        let light_choice = |appearance: &mut Appearance, value: &str| {
+            appearance.light_theme = Some(value.to_owned()).filter(|theme| theme != DEFAULT_FONT);
+        };
+        let dark_choice = |appearance: &mut Appearance, value: &str| {
+            appearance.dark_theme = Some(value.to_owned()).filter(|theme| theme != DEFAULT_FONT);
+        };
         let font_choice = |appearance: &mut Appearance, value: &str| {
             appearance.font = Some(value.to_owned()).filter(|font| font != DEFAULT_FONT);
         };
@@ -118,6 +144,8 @@ impl SettingsView {
         };
         let _subscriptions = vec![
             subscription,
+            follow(&light_theme, light_choice, cx),
+            follow(&dark_theme, dark_choice, cx),
             follow(&font, font_choice, cx),
             follow(&mono_font, mono_choice, cx),
             follow(&font_size, size_choice, cx),
@@ -133,6 +161,8 @@ impl SettingsView {
             font_size,
             mono_font,
             mono_font_size,
+            light_theme,
+            dark_theme,
             _subscriptions,
         }
     }
@@ -182,9 +212,24 @@ impl SettingsView {
                         .child(Select::new(size).id(format!("{id}-size"))),
                 )
         };
+        let theme = |id: &'static str, list: &Entity<Choices>| {
+            div()
+                .debug_selector(move || id.into())
+                .child(Select::new(list).id(id))
+        };
         v_flex()
             .gap_4()
             .child(field("Theme", h_flex().gap_1().children(themes), cx))
+            .child(field(
+                "Light theme",
+                theme("light-theme", &self.light_theme),
+                cx,
+            ))
+            .child(field(
+                "Dark theme",
+                theme("dark-theme", &self.dark_theme),
+                cx,
+            ))
             .child(field("Font", font("font", &self.font, &self.font_size), cx))
             .child(field(
                 "Code font",

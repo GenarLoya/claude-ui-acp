@@ -1,9 +1,9 @@
-//! The icons and fonts that the app ships with.
+//! The icons, fonts and themes that the app ships with.
 
 use std::borrow::Cow;
 
 use gpui::{App, AssetSource, Result, SharedString};
-use gpui_component::Theme;
+use gpui_component::{Theme, ThemeRegistry};
 
 /// JetBrains Mono with the Nerd Font icons, for code.
 pub const MONO_FONT: &str = "JetBrainsMono Nerd Font";
@@ -20,6 +20,39 @@ pub fn use_mono_font(cx: &mut App) {
         .expect("the embedded fonts are valid");
     // Through `update`, so the text views and editors get the font too.
     Theme::update(cx, |theme| theme.mono_font_family = MONO_FONT.into());
+}
+
+/// Registers the themes of gpui-kit, which the appearance settings choose from.
+pub fn load_themes(cx: &mut App) {
+    let themes = [
+        include_str!("../assets/themes/adventure.json"),
+        include_str!("../assets/themes/alduin.json"),
+        include_str!("../assets/themes/asciinema.json"),
+        include_str!("../assets/themes/aurora.json"),
+        include_str!("../assets/themes/ayu.json"),
+        include_str!("../assets/themes/catppuccin.json"),
+        include_str!("../assets/themes/everforest.json"),
+        include_str!("../assets/themes/fahrenheit.json"),
+        include_str!("../assets/themes/flexoki.json"),
+        include_str!("../assets/themes/gruvbox.json"),
+        include_str!("../assets/themes/harper.json"),
+        include_str!("../assets/themes/hybrid.json"),
+        include_str!("../assets/themes/jellybeans.json"),
+        include_str!("../assets/themes/kibble.json"),
+        include_str!("../assets/themes/macos-classic.json"),
+        include_str!("../assets/themes/mellifluous.json"),
+        include_str!("../assets/themes/molokai.json"),
+        include_str!("../assets/themes/solarized.json"),
+        include_str!("../assets/themes/spaceduck.json"),
+        include_str!("../assets/themes/tokyonight.json"),
+        include_str!("../assets/themes/twilight.json"),
+    ];
+    let registry = ThemeRegistry::global_mut(cx);
+    for theme in themes {
+        registry
+            .load_themes_from_str(theme)
+            .expect("the embedded themes are valid");
+    }
 }
 
 gpui_kit_assets::icon_assets!(
