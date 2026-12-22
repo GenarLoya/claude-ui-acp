@@ -149,7 +149,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let login = self.services.claude.login_command(&self.launch(&owner));
+        let launch = self.launch(&owner);
+        let login = self.services.claude.login_command(&launch);
         let view = cx.new(|cx| ChatView::new(session.clone(), login.into(), window, cx));
         let subscriptions = [
             cx.subscribe_in(&session, window, |this, session, event, window, cx| {
@@ -170,6 +171,7 @@ impl Workspace {
             view,
             unseen: Unseen::default(),
             forked: false,
+            account: launch.account,
             _subscriptions: subscriptions,
         });
     }
@@ -191,7 +193,11 @@ impl Workspace {
                     panels.git.update(cx, |git, cx| git.refresh_soon(cx));
                 }
             }
-            SessionEvent::Usage(windows) => self.usage.clone_from(windows),
+            SessionEvent::Usage(windows) => {
+                if let Some(chat) = self.chats.iter().find(|chat| chat.session == *session) {
+                    self.usage.insert(chat.account.clone(), windows.clone());
+                }
+            }
             SessionEvent::Notice(message) => self.notices.push(message.clone().into()),
             SessionEvent::Opened { .. } => {
                 self.features = session.read(cx).features();
@@ -251,7 +257,9 @@ impl Workspace {
                 role: self.role(&chat.owner),
             };
             let (claude, session) = (self.services.claude.clone(), chat.session.clone());
-            return claude.reconnect(&self.launch(&chat.owner), &session, start, cx);
+            let launch = self.launch(&chat.owner);
+            self.chats[index].account.clone_from(&launch.account);
+            return claude.reconnect(&launch, &session, start, cx);
         }
         let chat = self.chats.remove(index);
         if Layout::is_unstarted(&chat.id) {

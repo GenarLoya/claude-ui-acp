@@ -219,8 +219,7 @@ impl SettingsView {
                         false => button.ghost(),
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings.set_default_account(id.clone());
-                        this.changed(cx);
+                        this.set_default_account(id.clone(), cx);
                     })),
             )
         };
@@ -387,6 +386,12 @@ impl SettingsView {
     pub fn show(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         self.page = page;
         cx.notify();
+    }
+
+    /// Runs the projects and bots without an account of their own in `id`.
+    pub fn set_default_account(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.settings.set_default_account(id);
+        self.changed(cx);
     }
 
     fn changed(&self, cx: &mut Context<Self>) {

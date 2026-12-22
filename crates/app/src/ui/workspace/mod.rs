@@ -123,6 +123,8 @@ struct OpenChat {
     unseen: Unseen,
     /// A copy of another session, which is stored from the start.
     forked: bool,
+    /// The folder of the Claude account it runs in. `None` is Claude Code's own.
+    account: Option<PathBuf>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -146,7 +148,8 @@ pub struct Workspace {
     features: Features,
     /// The sessions that are being renamed or deleted.
     busy: HashSet<String>,
-    usage: Vec<UsageWindow>,
+    /// The limits of each Claude account, by its folder. `None` is Claude Code's own.
+    usage: HashMap<Option<PathBuf>, Vec<UsageWindow>>,
     /// The models that the last opened session offers.
     models: Option<SessionOption>,
     /// The bot that is open in the Bots section, also without a tab.
@@ -200,10 +203,13 @@ impl Workspace {
             cx.new(|cx| SettingsView::new(settings, page, pages, accounts_root, window, cx));
         let subscriptions = [
             cx.subscribe(&settings, |this, _, SettingsChanged(settings), cx| {
-                let accounts = this.state.settings.accounts.clone();
+                let accounts = |settings: &domain::state::Settings| {
+                    (settings.accounts.clone(), settings.default_account.clone())
+                };
+                let before = accounts(&this.state.settings);
                 this.state.set_settings(settings.clone());
                 // Projects and bots of a changed account list its history.
-                if this.state.settings.accounts != accounts {
+                if accounts(&this.state.settings) != before {
                     this.prepare_accounts(cx);
                     this.read_past_sessions(this.known_owners(), cx);
                 }
@@ -234,7 +240,7 @@ impl Workspace {
             past: HashMap::new(),
             features: Features::default(),
             busy: HashSet::new(),
-            usage: Vec::new(),
+            usage: HashMap::new(),
             models: None,
             selected_bot: None,
             settings,

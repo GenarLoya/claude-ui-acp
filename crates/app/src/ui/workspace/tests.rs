@@ -8,7 +8,7 @@ use std::{
 
 use domain::{
     chat::{PermissionOption, SessionState, ToolUpdate, TurnEnd, Update},
-    state::{LeftTab, RightTab, Tab},
+    state::{LeftTab, RightTab, SettingsPage, Tab},
     usage::UsageLevel,
 };
 use futures::{
@@ -978,6 +978,66 @@ fn a_bot_resumes_its_chat_after_a_restart(cx: &mut TestAppContext) {
             session_id: "b1".into(),
             role: Some("Role".into())
         }
+    );
+}
+
+#[gpui::test]
+fn the_status_bar_switches_the_default_account_and_shows_each_limits(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Fixture::with(
+        folder,
+        FakeClaude::default(),
+        |state, root| {
+            for name in ["work", "home"] {
+                fs::create_dir_all(root.join(name)).unwrap();
+                state.add_project(&root.join(name));
+            }
+            let settings = &mut state.settings;
+            let work = (settings.save_account(None, "Work", root.join("cfg/work"))).unwrap();
+            let home = (settings.save_account(None, "Home", root.join("cfg/home"))).unwrap();
+            settings.set_default_account(Some(work));
+            state.set_account(&Owner::Project(root.join("home")), Some(home));
+        },
+        cx,
+    );
+    let window = |percent| UsageWindow {
+        id: "five_hour".into(),
+        label: "5-hour limit".into(),
+        used_percent: Some(percent),
+        resets_at: Some(chrono::Utc::now() + chrono::TimeDelta::hours(3)),
+        level: UsageLevel::Normal,
+    };
+    app.click("new-session-work");
+    app.click("new-session-home");
+    for index in 0..2 {
+        let session_id = format!("s{index}");
+        app.send(index, Event::Opened { session_id });
+    }
+    // The limits of another account are not the default's.
+    app.send(1, Event::Usage(vec![window(50.)]));
+    assert!(app.shows("no-limits"));
+    app.send(0, Event::Usage(vec![window(34.)]));
+    assert!(app.shows("usage-five_hour"));
+
+    app.click("accounts");
+    assert!(app.shows("usage-account-1-five_hour") && app.shows("usage-account-2-five_hour"));
+    assert!(app.shows("no-usage-own"));
+    app.click("account-choice-account-2");
+    assert_eq!(
+        app.saved().settings.default_account.as_deref(),
+        Some("account-2")
+    );
+    assert!(app.shows("usage-five_hour") && !app.shows("account-choice-own"));
+    app.click("refresh-usage");
+    assert_eq!(app.command(0), Some(Command::RefreshUsage));
+    assert_eq!(app.command(1), Some(Command::RefreshUsage));
+
+    app.click("accounts");
+    app.click("manage-accounts");
+    let layout = app.saved().layout;
+    assert_eq!(
+        (layout.left_tab, layout.settings_page),
+        (LeftTab::Settings, SettingsPage::Accounts)
     );
 }
 
