@@ -27,7 +27,12 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 const ROW_HEIGHT: f32 = 28.;
 
 pub enum GitEvent {
-    OpenDiff { path: PathBuf, staged: bool },
+    OpenDiff {
+        path: PathBuf,
+        staged: bool,
+    },
+    /// A stage, unstage, discard or commit failed with what git wrote.
+    Failed(SharedString),
 }
 
 enum Loaded {
@@ -52,8 +57,6 @@ pub struct GitPanel {
     scheduled: bool,
     /// A stage, unstage, discard or commit runs.
     working: bool,
-    /// What git wrote when the last action failed.
-    error: Option<SharedString>,
     message: Entity<TextareaState>,
     _subscription: Subscription,
 }
@@ -82,7 +85,6 @@ impl GitPanel {
             read_again: false,
             scheduled: false,
             working: false,
-            error: None,
             message,
             _subscription: subscription,
         };
@@ -164,7 +166,6 @@ impl GitPanel {
             return;
         }
         self.working = true;
-        self.error = None;
         let result = cx.background_spawn(async move { action(&root) });
         cx.spawn_in(window, async move |this, cx| {
             let result = result.await;
@@ -173,7 +174,7 @@ impl GitPanel {
                 this.working = false;
                 match result {
                     Ok(()) => done(this, window, cx),
-                    Err(error) => this.error = Some(error.into()),
+                    Err(error) => cx.emit(GitEvent::Failed(error.into())),
                 }
                 this.refresh(cx);
                 cx.notify();
@@ -488,17 +489,6 @@ impl Render for GitPanel {
                     .gap_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .children(self.error.clone().map(|error| {
-                        div()
-                            .id("git-error")
-                            .debug_selector(|| "git-error".into())
-                            .max_h(px(160.))
-                            .overflow_y_scroll()
-                            .text_xs()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(cx.theme().danger)
-                            .child(error)
-                    }))
                     .child(
                         div()
                             .debug_selector(|| "commit-message".into())

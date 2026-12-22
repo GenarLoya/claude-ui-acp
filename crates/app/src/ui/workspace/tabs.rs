@@ -11,10 +11,10 @@ use domain::{
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _, px,
+    WindowControlArea, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     tab::{Tab, TabBar},
@@ -187,6 +187,8 @@ impl Workspace {
             SessionEvent::StateChanged => {
                 self.chat_started(session, cx);
                 self.state_changed(session, window, cx);
+                // A chat that waited for its turn to end moves to its new account.
+                self.switch_accounts(cx);
                 // A watcher does not see every change, such as one above the project.
                 let folder = session.read(cx).cwd();
                 if let Some(panels) = self.project_panels.get(folder) {
@@ -238,9 +240,38 @@ impl Workspace {
         if let Owner::Bot(bot) = &chat.owner
             && let Some(bot) = self.state.bot_mut(bot)
         {
-            bot.set_primary_session(id.to_owned());
+            bot.add_session(id.to_owned());
         }
         self.save(cx);
+    }
+
+    /// Moves the open chats whose account changed to it. A chat goes on with the
+    /// same session, which the accounts share; a running turn ends first.
+    pub(super) fn switch_accounts(&mut self, cx: &mut Context<Self>) {
+        for index in 0..self.chats.len() {
+            let chat = &self.chats[index];
+            let launch = self.launch(&chat.owner);
+            let session = chat.session.read(cx);
+            let idle = !matches!(
+                session.chat().state(),
+                SessionState::Working | SessionState::NeedsYou
+            );
+            if launch.account == chat.account
+                || !idle
+                || *session.phase() != Phase::Open
+                || !session.features().resume
+                || Layout::is_unstarted(&chat.id)
+            {
+                continue;
+            }
+            let start = Start::Reconnect {
+                session_id: chat.id.clone(),
+                role: self.role(&chat.owner),
+            };
+            let (claude, session) = (self.services.claude.clone(), chat.session.clone());
+            self.chats[index].account.clone_from(&launch.account);
+            claude.reconnect(&launch, &session, start, cx);
+        }
     }
 
     /// Starts the adapter again after it failed or asked for a login.
@@ -287,7 +318,7 @@ impl Workspace {
         self.open_tab(state::Tab::Chat { owner, session_id }, window, cx);
     }
 
-    /// Opens the bot's current chat, or its first one.
+    /// Opens the bot's home chat, or starts it.
     pub(super) fn open_bot(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let owner = Owner::Bot(id.to_owned());
         let unstarted = self
@@ -300,7 +331,7 @@ impl Workspace {
             .state
             .bot(id)
             .and_then(|bot| bot.primary_session.clone());
-        match unstarted.or(primary) {
+        match primary.or(unstarted) {
             Some(session) => self.open_chat(owner, session, window, cx),
             None => self.new_chat(owner, window, cx),
         }
@@ -367,7 +398,6 @@ impl Workspace {
     /// puts the focus in the active tab.
     pub(super) fn tab_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_closed(cx);
-        self.remember_selection();
         match self.active_tab().cloned() {
             Some(state::Tab::Chat { owner, session_id }) => {
                 if self.chat(&session_id).is_none() {
@@ -408,21 +438,6 @@ impl Workspace {
         self.update_active_project(window, cx);
         self.focus_active_tab(window, cx);
         cx.notify();
-    }
-
-    /// What the active tab belongs to stays selected when the tab closes.
-    fn remember_selection(&mut self) {
-        let owner = match self.active_tab() {
-            Some(state::Tab::Chat { owner, .. }) => owner.clone(),
-            Some(state::Tab::File { project, .. } | state::Tab::Diff { project, .. }) => {
-                Owner::Project(project.clone())
-            }
-            None => return,
-        };
-        // A project is remembered by the tabs that show, as each has its own.
-        if let Owner::Bot(id) = owner {
-            self.selected_bot = Some(id);
-        }
     }
 
     fn drop_closed(&mut self, cx: &Context<Self>) {
@@ -745,13 +760,37 @@ impl Workspace {
     pub(super) fn render_center(&self, cx: &Context<Self>) -> impl IntoElement {
         let layout = &self.state.layout;
         let center = v_flex().debug_selector(|| "center".into()).size_full();
+        // The window's buttons end the row of tabs, as the app draws its own
+        // title bar, and the empty space after the tabs moves the window.
+        let window_buttons = || {
+            TitleBar::new()
+                .pl_0()
+                .bg(cx.theme().tab_bar)
+                .border_color(cx.theme().border)
+                .text_color(cx.theme().muted_foreground)
+        };
         if layout.left_tab == LeftTab::Settings {
-            return center.child(self.settings.clone());
+            let bar = h_flex()
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                )
+                .child(window_buttons());
+            return center.child(bar).child(self.settings.clone());
         }
         center
             .child(
                 TabBar::new("center-tabs")
                     .w_full()
+                    .last_empty_space(
+                        div()
+                            .id("drag-window")
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
+                    )
                     .children(
                         layout
                             .tabs
@@ -761,15 +800,22 @@ impl Workspace {
                     )
                     .when_some(layout.active_tab, |bar, index| bar.selected_index(index))
                     .suffix(
-                        div().debug_selector(|| "toggle-right".into()).px_1().child(
-                            Button::new("toggle-right")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(gpui_kit_assets::IconName::PanelRight))
-                                .selected(layout.right_visible)
-                                .tooltip("Git and files")
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_right(cx))),
-                        ),
+                        h_flex()
+                            .h_full()
+                            .child(
+                                div().debug_selector(|| "toggle-right".into()).px_1().child(
+                                    Button::new("toggle-right")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(gpui_kit_assets::IconName::PanelRight))
+                                        .selected(layout.right_visible)
+                                        .tooltip("Git and files")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.toggle_right(cx)),
+                                        ),
+                                ),
+                            )
+                            .child(window_buttons()),
                     )
                     .on_click(cx.listener(|this, index: &usize, window, cx| {
                         this.activate_tab(*index, window, cx);

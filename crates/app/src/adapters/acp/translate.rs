@@ -88,7 +88,15 @@ pub fn notification(method: &str, params: &Value) -> Option<Event> {
 fn session_update(update: SessionUpdate) -> Option<Update> {
     match update {
         SessionUpdate::UserMessageChunk(chunk) => message(chunk).map(Update::UserChunk),
-        SessionUpdate::AgentMessageChunk(chunk) => message(chunk).map(Update::AgentChunk),
+        SessionUpdate::AgentMessageChunk(chunk) => {
+            match claude_code(&chunk.meta, "parentToolUseId").map(str::to_owned) {
+                Some(parent) => Some(Update::SubagentChunk {
+                    parent,
+                    chunk: chunk_message(chunk),
+                }),
+                None => message(chunk).map(Update::AgentChunk),
+            }
+        }
         SessionUpdate::AgentThoughtChunk(chunk) => message(chunk).map(Update::ThoughtChunk),
         SessionUpdate::ToolCall(call) => {
             let subagent = matches!(claude_code(&call.meta, "toolName"), Some("Agent" | "Task"))
@@ -346,17 +354,21 @@ pub fn session_options(options: Vec<SessionConfigOption>) -> Vec<SessionOption> 
     options.into_iter().filter_map(translate).collect()
 }
 
-/// `None` for what a subagent says: its final report is the result of its tool call.
+/// `None` for what a subagent says, which is not part of the chat.
 fn message(chunk: ContentChunk) -> Option<Message> {
     if claude_code(&chunk.meta, "parentToolUseId").is_some() {
         return None;
     }
+    Some(chunk_message(chunk))
+}
+
+fn chunk_message(chunk: ContentChunk) -> Message {
     let id = chunk.message_id.map(|id| id.to_string());
     let image = match &chunk.content {
         ContentBlock::Image(image) => STANDARD.decode(&image.data).ok(),
         _ => None,
     };
-    Some(match image.and_then(|data| Image::new(data).ok()) {
+    match image.and_then(|data| Image::new(data).ok()) {
         Some(image) => Message {
             id,
             text: String::new(),
@@ -367,16 +379,27 @@ fn message(chunk: ContentChunk) -> Option<Message> {
             text: text(&chunk.content),
             images: Vec::new(),
         },
-    })
+    }
 }
 
 fn tool_update(update: ToolCallUpdate) -> ToolUpdate {
     let fields = update.fields;
     let (output, exit_code) = command_output(update.meta.as_ref());
-    let subagent = fields
-        .raw_input
-        .as_ref()
-        .and_then(|input| input["subagent_type"].as_str());
+    let input = |key: &str| {
+        let input = fields.raw_input.as_ref()?;
+        input[key].as_str().map(str::to_owned)
+    };
+    let subagent = input("subagent_type");
+    let prompt = subagent.is_some().then(|| input("prompt")).flatten();
+    // A subagent runs in the background when the call asks for it or its
+    // definition does, which only its result tells.
+    let response =
+        (update.meta.as_ref()).and_then(|meta| meta.get("claudeCode")?.get("toolResponse"));
+    let background = (fields.raw_input.as_ref())
+        .is_some_and(|input| input["run_in_background"] == true)
+        || response.is_some_and(|response| {
+            response["isAsync"] == true || response["status"] == "async_launched"
+        });
     ToolUpdate {
         id: update.tool_call_id.to_string(),
         title: fields.title,
@@ -421,7 +444,9 @@ fn tool_update(update: ToolCallUpdate) -> ToolUpdate {
                 .map(|location| location.path)
                 .collect()
         }),
-        subagent: subagent.map(Into::into),
+        subagent,
+        prompt,
+        background,
         parent: claude_code(&update.meta, "parentToolUseId").map(Into::into),
     }
 }
@@ -605,6 +630,24 @@ mod tests {
     }
 
     #[test]
+    fn a_subagent_in_the_background_keeps_its_turn_but_not_the_chat() {
+        let transcript = include_str!("../../../tests/fixtures/acp/background_subagent.jsonl");
+        // While its command runs, the agent only waits for it.
+        let running: Vec<&str> = (transcript.lines())
+            .take_while(|line| !line.contains("terminal_exit"))
+            .collect();
+        let (chat, _) = replay(&running.join("\n"));
+        assert_eq!(chat.state(), SessionState::Working);
+        assert_eq!((chat.is_busy(), chat.running_subagents()), (false, 1));
+
+        let (chat, _) = replay(transcript);
+        assert_eq!(
+            (chat.state(), chat.running_subagents()),
+            (SessionState::Done, 0)
+        );
+    }
+
+    #[test]
     fn translates_a_turn_with_an_edit_a_permission_and_a_subagent() {
         let (chat, _) = replay(include_str!(
             "../../../tests/fixtures/acp/edit_permission_subagent.jsonl"
@@ -749,13 +792,39 @@ mod tests {
     }
 
     #[test]
-    fn a_subagents_own_text_stays_out_of_the_chat() {
-        let update = json!({ "sessionId": "s", "update": {
+    fn a_subagents_own_text_goes_to_its_launch() {
+        let said = update(json!({
             "sessionUpdate": "agent_message_chunk",
             "content": { "type": "text", "text": "inner" },
             "_meta": { "claudeCode": { "parentToolUseId": "t" } },
-        }});
-        assert!(notification("session/update", &update).is_none());
+        }));
+        let Some(Event::Chat(Update::SubagentChunk { parent, chunk })) = said else {
+            panic!("{said:?}")
+        };
+        assert_eq!((&*parent, &*chunk.text), ("t", "inner"));
+
+        let launch = update(json!({
+            "sessionUpdate": "tool_call", "toolCallId": "t", "title": "Find it",
+            "rawInput": { "subagent_type": "Explore", "prompt": "Find the bug" },
+        }));
+        let Some(Event::Chat(Update::Tool(launch))) = launch else {
+            panic!("{launch:?}")
+        };
+        assert_eq!(launch.prompt.as_deref(), Some("Find the bug"));
+        assert!(!launch.background);
+
+        // Its definition can put it in the background, which its result tells.
+        let launched = update(json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "t",
+            "_meta": { "claudeCode": {
+                "toolName": "Agent",
+                "toolResponse": { "status": "async_launched", "isAsync": true },
+            } },
+        }));
+        let Some(Event::Chat(Update::Tool(launched))) = launched else {
+            panic!("{launched:?}")
+        };
+        assert!(launched.background);
     }
 
     fn update(update: Value) -> Option<Event> {

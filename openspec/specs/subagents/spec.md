@@ -45,12 +45,21 @@ The user SHALL be able to create a definition in a chosen scope with name, descr
 - **THEN** the list reflects the change without a restart
 
 ### Requirement: Running subagents in a session
-The chat SHALL show each subagent the agent launches as a nested, collapsible block with its type, description, state (running, done, failed) and its tool activity. The session SHALL show a count of running subagents.
+The chat SHALL show each subagent the agent launches as a card with its state, description and start time, over a box with what it is doing (the last call it made or "Starting…"), its type, the time it took and its call count. While subagents run, a "N running" badge over the input SHALL list them to open one. A subagent in the background SHALL show as running until the turn that launched it ends, and while the agent only waits for such subagents the input SHALL send into the turn instead of queuing. What the subagent does and says SHALL NOT show in the chat itself. Clicking the card SHALL open a drawer that rises from the bottom over the dimmed chat, which closes it when clicked, with the subagent's description, type, state, time and calls, its prompt (folded, with "Show full message"), its calls grouped in summaries such as "Used 2 tools, ran 1 command · 1 failed" that open to the calls, what it said, and "Working…" while it runs. The session SHALL show a count of running subagents.
 
 #### Scenario: Subagent launched
 - **WHEN** the agent launches a subagent during a turn
-- **THEN** a nested block appears with state running, and the tab shows the running-subagent count
+- **THEN** a card appears with state running, the badge over the input counts it, and the tab shows the running-subagent count
+
+#### Scenario: Open a subagent
+- **WHEN** the user clicks the card of a subagent
+- **THEN** a panel opens with its prompt, the summaries of its calls and what it said, and it updates while the subagent works
+- **AND** clicking a summary shows its calls, and the close button closes the panel
+
+#### Scenario: Subagent resumed
+- **WHEN** the agent resumes in a later turn a subagent that an earlier turn launched
+- **THEN** once the subagent works again its card shows running and the badge counts it until that turn ends, and the input sends into the turn
 
 #### Scenario: Subagent finishes
 - **WHEN** the subagent completes
-- **THEN** its block shows done with its final result collapsed, and the count decreases
+- **THEN** its card shows done and how long it took, the panel shows its report, and the count decreases

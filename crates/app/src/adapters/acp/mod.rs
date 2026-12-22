@@ -1,7 +1,7 @@
 //! Runs one Claude Code session over ACP, in its own adapter process.
 
 mod discovery;
-mod translate;
+pub(crate) mod translate;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -196,6 +196,7 @@ impl fmt::Display for Failure {
 pub fn open_session(
     adapter: AcpAgentConfig,
     cwd: PathBuf,
+    folders: Vec<PathBuf>,
     start: Start,
 ) -> (
     UnboundedSender<Command>,
@@ -207,7 +208,7 @@ pub fn open_session(
     (
         command_sender,
         events,
-        run(adapter, cwd, start, commands, Events(event_sender)),
+        run(adapter, cwd, folders, start, commands, Events(event_sender)),
     )
 }
 
@@ -308,6 +309,7 @@ fn watched_agent(adapter: AcpAgentConfig) -> (AcpAgent, StderrTail) {
 async fn run(
     adapter: AcpAgentConfig,
     cwd: PathBuf,
+    folders: Vec<PathBuf>,
     start: Start,
     commands: UnboundedReceiver<Command>,
     events: Events,
@@ -383,7 +385,7 @@ async fn run(
         .connect_with(agent, {
             let events = events.clone();
             async move |cx: ConnectionTo<Agent>| {
-                serve(cx, cwd, start, commands, requests, events).await
+                serve(cx, cwd, folders, start, commands, requests, events).await
             }
         })
         .await;
@@ -444,6 +446,7 @@ async fn initialize(cx: &ConnectionTo<Agent>) -> Result<Features, Error> {
 async fn serve(
     cx: ConnectionTo<Agent>,
     cwd: PathBuf,
+    folders: Vec<PathBuf>,
     start: Start,
     mut commands: UnboundedReceiver<Command>,
     requests: Requests,
@@ -455,30 +458,38 @@ async fn serve(
     let prompt = |role: Option<String>| role.map(|role| SystemPrompt::new(vec![role.into()]));
     let (session, options, model) = match start {
         Start::New { role, model } => {
-            let request = NewSessionRequest::new(cwd).system_prompt(prompt(role));
+            let request = NewSessionRequest::new(cwd)
+                .additional_directories(folders)
+                .system_prompt(prompt(role));
             let opened = cx.send_request(request).block_task().await?;
             (opened.session_id, opened.config_options, model)
         }
         Start::Resume { session_id, role } => {
             let session = SessionId::new(session_id);
-            let request = LoadSessionRequest::new(session.clone(), cwd).system_prompt(prompt(role));
+            let request = LoadSessionRequest::new(session.clone(), cwd)
+                .additional_directories(folders)
+                .system_prompt(prompt(role));
             let opened = cx.send_request(request).block_task().await?;
             (session, opened.config_options, None)
         }
         Start::Reconnect { session_id, role } => {
             let session = SessionId::new(session_id);
-            let request =
-                ResumeSessionRequest::new(session.clone(), cwd).system_prompt(prompt(role));
+            let request = ResumeSessionRequest::new(session.clone(), cwd)
+                .additional_directories(folders)
+                .system_prompt(prompt(role));
             let opened = cx.send_request(request).block_task().await?;
             (session, opened.config_options, None)
         }
         Start::Fork { session_id, role } => {
             let role = prompt(role);
-            let request =
-                ForkSessionRequest::new(session_id, cwd.clone()).system_prompt(role.clone());
+            let request = ForkSessionRequest::new(session_id, cwd.clone())
+                .additional_directories(folders.clone())
+                .system_prompt(role.clone());
             let session = cx.send_request(request).block_task().await?.session_id;
             // A fork answers without its chat, and a load sends it.
-            let request = LoadSessionRequest::new(session.clone(), cwd).system_prompt(role);
+            let request = LoadSessionRequest::new(session.clone(), cwd)
+                .additional_directories(folders)
+                .system_prompt(role);
             let opened = cx.send_request(request).block_task().await?;
             (session, opened.config_options, None)
         }
@@ -820,6 +831,7 @@ mod tests {
         let (_commands, events, session) = open_session(
             adapter,
             "/".into(),
+            Vec::new(),
             Start::New {
                 role: None,
                 model: None,
@@ -974,7 +986,8 @@ mod tests {
             "#,
             log = log.display(),
         ));
-        let (commands, mut events, session) = open_session(adapter, "/work".into(), start);
+        let (commands, mut events, session) =
+            open_session(adapter, "/work".into(), Vec::new(), start);
         let mut seen = Vec::new();
         let mut commands = Some(commands);
         let follow = async {

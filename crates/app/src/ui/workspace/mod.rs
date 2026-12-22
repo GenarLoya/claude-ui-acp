@@ -152,8 +152,6 @@ pub struct Workspace {
     usage: HashMap<Option<PathBuf>, Vec<UsageWindow>>,
     /// The models that the last opened session offers.
     models: Option<SessionOption>,
-    /// The bot that is open in the Bots section, also without a tab.
-    selected_bot: Option<String>,
     settings: Entity<SettingsView>,
     /// The projects whose sessions are hidden.
     collapsed: HashSet<Owner>,
@@ -212,6 +210,7 @@ impl Workspace {
                 if accounts(&this.state.settings) != before {
                     this.prepare_accounts(cx);
                     this.read_past_sessions(this.known_owners(), cx);
+                    this.switch_accounts(cx);
                 }
                 this.save(cx);
             }),
@@ -242,7 +241,6 @@ impl Workspace {
             busy: HashSet::new(),
             usage: HashMap::new(),
             models: None,
-            selected_bot: None,
             settings,
             collapsed: HashSet::new(),
             unfolded: HashSet::new(),
@@ -337,6 +335,7 @@ impl Workspace {
                 .state
                 .account_of(owner)
                 .map(|account| account.folder.clone()),
+            folders: self.state.folders(owner).to_vec(),
         }
     }
 
@@ -355,6 +354,7 @@ impl Workspace {
                 muted: false,
                 archived: Vec::new(),
                 account: None,
+                folders: Vec::new(),
             }
             .name()
             .into(),

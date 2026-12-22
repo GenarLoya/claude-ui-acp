@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::state::{AppState, Bot, Owner, Tab};
+use crate::state::{AppState, Bot, Space};
 
 /// What the user fills in to create or edit a bot.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -52,13 +52,16 @@ impl Bot {
         self.role_prompt.trim().lines().next().unwrap_or_default()
     }
 
-    /// Makes `session` the chat that the bot opens from now on.
-    pub fn set_primary_session(&mut self, session: String) {
-        self.older_sessions.retain(|older| *older != session);
-        if let Some(previous) = self.primary_session.replace(session)
-            && Some(&previous) != self.primary_session.as_ref()
+    /// Lists a started session: the first one is the bot's home chat, the
+    /// others go under it, newest first.
+    pub fn add_session(&mut self, session: String) {
+        if self.primary_session.as_ref() == Some(&session) || self.older_sessions.contains(&session)
         {
-            self.older_sessions.insert(0, previous);
+            return;
+        }
+        match self.primary_session {
+            None => self.primary_session = Some(session),
+            Some(_) => self.older_sessions.insert(0, session),
         }
     }
 
@@ -112,6 +115,7 @@ impl AppState {
             primary_session: None,
             older_sessions: Vec::new(),
             account: None,
+            folders: Vec::new(),
         });
         Ok(id)
     }
@@ -119,9 +123,7 @@ impl AppState {
     /// Also closes the bot's tabs.
     pub fn remove_bot(&mut self, id: &str) {
         self.bots.retain(|bot| bot.id != id);
-        let owner = Owner::Bot(id.to_owned());
-        self.layout
-            .retain_all_tabs(|tab| !matches!(tab, Tab::Chat { owner: of, .. } if *of == owner));
+        self.layout.close_space(&Space::Bot(id.to_owned()));
     }
 }
 
@@ -155,6 +157,7 @@ pub(crate) fn next_id<'a>(kind: &str, used: impl Iterator<Item = &'a str>) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{Owner, Tab};
 
     fn draft(name: &str, folder: PathBuf) -> BotDraft {
         BotDraft {
@@ -207,10 +210,7 @@ mod tests {
             ("One", "Write.")
         );
 
-        state
-            .bot_mut(&first)
-            .unwrap()
-            .set_primary_session("s1".into());
+        state.bot_mut(&first).unwrap().add_session("s1".into());
         let model = BotDraft {
             model: Some(" opus ".into()),
             ..draft("New", folder.path().into())
@@ -236,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_chat_keeps_the_older_ones() {
+    fn the_first_chat_is_home_and_new_ones_go_under_it() {
         let folder = tempfile::tempdir().unwrap();
         let mut state = AppState::default();
         let id = state
@@ -244,7 +244,7 @@ mod tests {
             .unwrap();
         let bot = state.bot_mut(&id).unwrap();
         for session in ["s1", "s2", "s2", "s3", "s1"] {
-            bot.set_primary_session(session.into());
+            bot.add_session(session.into());
         }
         assert_eq!(bot.primary_session.as_deref(), Some("s1"));
         assert_eq!(bot.older_sessions, ["s3", "s2"]);

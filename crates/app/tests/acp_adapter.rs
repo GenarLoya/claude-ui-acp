@@ -65,6 +65,7 @@ fn switches_the_model_asks_permission_steers_and_stops() {
     let (commands, events, session) = open_session(
         adapter,
         folder.path().into(),
+        Vec::new(),
         Start::New {
             role: None,
             model: None,

@@ -19,6 +19,8 @@ pub struct Launch {
     /// The folder of the account's configuration; `None` is the one Claude
     /// Code uses on its own.
     pub account: Option<PathBuf>,
+    /// Other folders that the sessions reach besides the one they run in.
+    pub folders: Vec<PathBuf>,
 }
 
 /// The variable that points Claude Code at an account's configuration.
@@ -84,7 +86,7 @@ fn adapter_config(launch: &Launch) -> AcpAgentConfig {
 impl Claude for AcpClaude {
     fn open(&self, launch: &Launch, cwd: PathBuf, start: Start, cx: &mut App) -> Entity<Session> {
         let adapter = adapter_config(launch);
-        cx.new(|cx| Session::open(adapter, cwd, start, cx))
+        cx.new(|cx| Session::open(adapter, cwd, launch.folders.clone(), start, cx))
     }
 
     fn past_sessions(
@@ -97,7 +99,10 @@ impl Claude for AcpClaude {
 
     fn reconnect(&self, launch: &Launch, session: &Entity<Session>, start: Start, cx: &mut App) {
         let adapter = adapter_config(launch);
-        session.update(cx, |session, cx| session.reconnect(adapter, start, cx));
+        let folders = launch.folders.clone();
+        session.update(cx, |session, cx| {
+            session.reconnect(adapter, folders, start, cx)
+        });
     }
 
     fn rename(
@@ -127,6 +132,7 @@ mod tests {
         let launch = Launch {
             adapter: Some("/opt/claude-agent-acp".into()),
             account: Some("/cfg/work".into()),
+            folders: Vec::new(),
         };
         let config = adapter_config(&launch);
         assert_eq!(

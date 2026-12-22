@@ -1,4 +1,5 @@
-//! The Files tab of the right panel: one folder as a tree.
+//! The Files tab of the right panel: a folder as a tree, and below it the
+//! other folders of its project or bot.
 
 use std::{
     collections::HashMap,
@@ -32,6 +33,8 @@ pub enum TreeEvent {
 
 pub struct FileTree {
     root: PathBuf,
+    /// The other folders, each a folder at the top of the tree.
+    others: Vec<PathBuf>,
     /// The expanded folders. An empty list can also be one still being read.
     folders: HashMap<PathBuf, Vec<Entry>>,
     show_ignored: bool,
@@ -48,6 +51,7 @@ impl FileTree {
     pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             root: root.clone(),
+            others: Vec::new(),
             folders: HashMap::new(),
             show_ignored: false,
             selected: None,
@@ -57,6 +61,18 @@ impl FileTree {
         };
         this.expand(root, cx);
         this
+    }
+
+    /// Shows `others` below the folder; those that stay keep their state.
+    pub fn set_others(&mut self, others: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if others == self.others {
+            return;
+        }
+        for gone in self.others.iter().filter(|it| !others.contains(it)) {
+            self.folders.retain(|open, _| !open.starts_with(gone));
+        }
+        self.others = others;
+        cx.notify();
     }
 
     fn expand(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
@@ -133,12 +149,15 @@ impl FileTree {
 
     /// Expands the tree down to `path` and selects it.
     pub fn reveal(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if !path.starts_with(&self.root) {
+        let Some(root) = (std::iter::once(&self.root).chain(&self.others))
+            .find(|root| path.starts_with(root))
+            .cloned()
+        else {
             return;
-        }
+        };
         self.selected = Some(path.to_owned());
         self.reveal = true;
-        let inside = |folder: &&Path| folder.starts_with(&self.root);
+        let inside = |folder: &&Path| folder.starts_with(&root);
         let folders = path
             .ancestors()
             .skip(1)
@@ -181,6 +200,15 @@ impl FileTree {
     fn rows(&self) -> Vec<(usize, Entry)> {
         let mut rows = Vec::new();
         self.add_rows(&self.root, 0, &mut rows);
+        for other in &self.others {
+            let entry = Entry {
+                path: other.clone(),
+                is_folder: true,
+                ignored: false,
+            };
+            rows.push((0, entry));
+            self.add_rows(other, 1, &mut rows);
+        }
         rows
     }
 

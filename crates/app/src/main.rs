@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use domain::state::{AppState, StateError};
-use gpui::{AppContext as _, SharedString, TitlebarOptions, WindowOptions};
-use gpui_component::Root;
+use gpui::{AppContext as _, SharedString, TitlebarOptions};
+use gpui_component::{Root, TitleBar};
 
 use claude_ui::{
     adapters::notifier::DesktopNotifier,
@@ -39,13 +39,12 @@ fn main() {
             })
             .detach();
 
-            let options = WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Claude UI".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
+            // The app draws its own title bar, in its colors.
+            let mut options = TitleBar::window_options();
+            options.titlebar = Some(TitlebarOptions {
+                title: Some("Claude UI".into()),
+                ..TitleBar::title_bar_options()
+            });
             let window = cx.open_window(options, |window, cx| {
                 let (clicks, clicked) = unbounded();
                 let services = Services {

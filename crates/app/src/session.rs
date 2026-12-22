@@ -55,6 +55,8 @@ pub struct Session {
     /// `None` until the adapter has opened the session.
     id: Option<String>,
     cwd: PathBuf,
+    /// Other folders that the session reaches.
+    folders: Vec<PathBuf>,
     phase: Phase,
     chat: Chat,
     title: Option<String>,
@@ -79,21 +81,25 @@ pub struct Session {
 impl EventEmitter<SessionEvent> for Session {}
 
 impl Session {
-    /// Starts an adapter process with a session in `cwd`.
+    /// Starts an adapter process with a session in `cwd` that also reaches
+    /// `folders`.
     pub fn open(
         adapter: AcpAgentConfig,
         cwd: PathBuf,
+        folders: Vec<PathBuf>,
         start: Start,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (commands, events, process) = open_session(adapter, cwd.clone(), start);
-        let mut session = Self::new(cwd, commands, events, cx);
+        let (commands, events, process) =
+            open_session(adapter, cwd.clone(), folders.clone(), start);
+        let mut session = Self::new(cwd, folders, commands, events, cx);
         session.process = Some(cx.background_spawn(process));
         session
     }
 
     pub(crate) fn new(
         cwd: PathBuf,
+        folders: Vec<PathBuf>,
         commands: UnboundedSender<Command>,
         events: UnboundedReceiver<Event>,
         cx: &mut Context<Self>,
@@ -101,6 +107,7 @@ impl Session {
         Self {
             id: None,
             cwd,
+            folders,
             phase: Phase::Opening,
             chat: Chat::default(),
             title: None,
@@ -129,8 +136,16 @@ impl Session {
     }
 
     /// Starts another adapter process for this session, and keeps its chat.
-    pub fn reconnect(&mut self, adapter: AcpAgentConfig, start: Start, cx: &mut Context<Self>) {
-        let (commands, events, process) = open_session(adapter, self.cwd.clone(), start);
+    pub fn reconnect(
+        &mut self,
+        adapter: AcpAgentConfig,
+        folders: Vec<PathBuf>,
+        start: Start,
+        cx: &mut Context<Self>,
+    ) {
+        let (commands, events, process) =
+            open_session(adapter, self.cwd.clone(), folders.clone(), start);
+        self.folders = folders;
         self.attach(commands, events, cx);
         self.process = Some(cx.background_spawn(process));
     }
@@ -162,6 +177,10 @@ impl Session {
 
     pub fn cwd(&self) -> &Path {
         &self.cwd
+    }
+
+    pub fn folders(&self) -> &[PathBuf] {
+        &self.folders
     }
 
     pub fn chat(&self) -> &Chat {
@@ -226,9 +245,10 @@ impl Session {
         }
     }
 
-    /// Sends a message, or holds it until the running turn ends.
+    /// Sends a message, or holds it until the running turn ends. While the turn
+    /// only waits for subagents in the background, it goes into the turn.
     pub fn prompt(&mut self, message: impl Into<Message>, cx: &mut Context<Self>) {
-        if self.is_running() {
+        if self.chat.is_busy() {
             self.chat.enqueue(message.into());
             cx.notify();
         } else {
@@ -410,7 +430,8 @@ mod tests {
         fn new(cx: &mut TestAppContext) -> Self {
             let (events, receiver) = unbounded();
             let (sender, commands) = unbounded();
-            let session = cx.new(|cx| Session::new("/work".into(), sender, receiver, cx));
+            let session =
+                cx.new(|cx| Session::new("/work".into(), Vec::new(), sender, receiver, cx));
             let harness = Self {
                 session,
                 events,

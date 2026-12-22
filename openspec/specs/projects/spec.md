@@ -21,8 +21,19 @@ The user SHALL be able to add a local folder as a project through a folder picke
 - **WHEN** the user removes a project
 - **THEN** it leaves the sidebar and the persisted list, and the folder and its Claude Code history on disk are untouched
 
+### Requirement: Other folders
+A project or bot SHALL be able to have other folders besides the one its sessions run in. Its new sessions SHALL reach them as additional workspace roots, and their files SHALL be offered after `@` by their whole path.
+
+#### Scenario: Add a folder
+- **WHEN** the user chooses "Add folder…" in the menu of a project or bot and picks folders
+- **THEN** they are listed in that menu to be removed, and the next session it starts reaches them
+
+#### Scenario: Mention a file of another folder
+- **WHEN** the user types `@` and part of the name of a file in another folder
+- **THEN** the file is offered, and choosing it mentions its whole path
+
 ### Requirement: Project sessions in the sidebar
-Each project item SHALL expand to list its sessions with title, state indicator and last-activity time, and SHALL offer an action to start a new session.
+Each project item SHALL expand to list its sessions, joined to it by tree lines, with title, state indicator and last-activity time, and SHALL offer an action to start a new session.
 
 #### Scenario: Select a session
 - **WHEN** the user clicks a session under a project
@@ -40,7 +51,7 @@ The project of the focused tab SHALL be the active project. The Git panel and th
 - **THEN** the project shows a missing-folder warning and offers to remove it
 
 ### Requirement: Tabs of each project
-Each project SHALL have its own tabs, kept apart from those of the other projects and the bots. Opening a chat, file or diff of a project SHALL show that project's tabs and add the tab there. The project that shows SHALL be remembered across restarts.
+Each project SHALL have its own tabs, kept apart from those of the other projects and of each bot. Opening a chat, file or diff of a project SHALL show that project's tabs and add the tab there. The project that shows SHALL be remembered across restarts.
 
 #### Scenario: Open a chat of another project
 - **WHEN** the tabs of one project show and the user opens a chat of another project

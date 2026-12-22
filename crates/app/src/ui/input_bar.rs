@@ -389,8 +389,22 @@ impl InputBar {
     }
 
     fn reload_files(&mut self, cx: &mut Context<Self>) {
-        let folder = self.session.read(cx).cwd().to_owned();
-        let files = cx.background_spawn(async move { project_files(&folder) });
+        let session = self.session.read(cx);
+        let (folder, others) = (session.cwd().to_owned(), session.folders().to_vec());
+        // Those of the other folders go by their whole path.
+        let files = cx.background_spawn(async move {
+            let mut files = project_files(&folder);
+            for other in others {
+                let root = other.to_string_lossy().replace('\\', "/");
+                let root = root.trim_end_matches('/');
+                files.extend(
+                    project_files(&other)
+                        .iter()
+                        .map(|it| format!("{root}/{it}")),
+                );
+            }
+            files
+        });
         self.load_files = Some(cx.spawn(async move |this, cx| {
             let files = files.await;
             // The view is gone only when its window is closing.
@@ -894,10 +908,8 @@ fn choice_label(choice: &Choice) -> String {
 impl Render for InputBar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
-        let running = matches!(
-            session.chat().state(),
-            SessionState::Working | SessionState::NeedsYou
-        );
+        // Subagents in the background leave the input free.
+        let running = session.chat().is_busy();
         let empty = !self.has_message(cx);
         let hint = command::hint(session.slash_commands(), &self.text.read(cx).value())
             .map(|hint| hint.to_owned());
@@ -1080,6 +1092,14 @@ mod tests {
     }
 
     fn open(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
+        open_with(cx, Vec::new())
+    }
+
+    /// With the session reaching `folders` besides its own.
+    fn open_with(
+        cx: &mut TestAppContext,
+        folders: Vec<PathBuf>,
+    ) -> (Harness, &mut VisualTestContext) {
         cx.update(gpui_component::init);
         // Files are listed on a real disk.
         cx.executor().allow_parking();
@@ -1090,7 +1110,7 @@ mod tests {
         let (events, receiver) = unbounded();
         let (sender, commands) = unbounded();
         let cwd = folder.path().to_owned();
-        let session = cx.new(|cx| Session::new(cwd, sender, receiver, cx));
+        let session = cx.new(|cx| Session::new(cwd, folders, sender, receiver, cx));
         let (window, cx) = cx.add_window_view(|window, cx| {
             BottomBar(cx.new(|cx| InputBar::new(session, window, cx)))
         });
@@ -1160,6 +1180,18 @@ mod tests {
         settle(cx);
         click(cx, "send");
         assert_eq!(harness.command(), Some(Command::Prompt("three".into())));
+    }
+
+    #[gpui::test]
+    fn mentions_the_files_of_the_other_folders_by_their_whole_path(cx: &mut TestAppContext) {
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("gamma.md"), "").unwrap();
+        let (harness, cx) = open_with(cx, vec![other.path().to_owned()]);
+        cx.simulate_input("@gam");
+        settle(cx);
+        harness.keys("enter", cx);
+        let root = other.path().to_string_lossy().replace('\\', "/");
+        assert_eq!(harness.text(cx), mention::text(&format!("{root}/gamma.md")));
     }
 
     #[gpui::test]

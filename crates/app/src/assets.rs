@@ -58,11 +58,13 @@ pub fn load_themes(cx: &mut App) {
 gpui_kit_assets::icon_assets!(
     ExtraIcons,
     [
+        ArrowUpRight,
         Book,
         CornerDownLeft,
         FolderBookmark,
         GitBranch,
         GitMerge,
+        House,
         ListEnd,
         MessageSquare,
         PanelRight,

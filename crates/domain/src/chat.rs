@@ -26,6 +26,8 @@ pub struct Chat {
     /// Messages the app holds until the running turn ends, in sending order.
     waiting: Vec<Message>,
     state: SessionState,
+    /// The first entry of the running or last turn.
+    turn_start: usize,
 }
 
 /// A message sent during a turn, which the agent has not accepted yet.
@@ -41,6 +43,11 @@ pub enum Entry {
     Agent(Message),
     Thought(Message),
     Tool(ToolCall),
+    /// What the subagent launched by the call `parent` says.
+    Subagent {
+        parent: String,
+        message: Message,
+    },
     Plan(Vec<PlanStep>),
     Permission(Permission),
     Form(Form),
@@ -104,6 +111,11 @@ pub struct ToolCall {
     /// The agent type, when this call launches a subagent. The call's title is
     /// then the subagent's description, and its status the subagent's state.
     pub subagent: Option<String>,
+    /// What the call asked its subagent to do.
+    pub prompt: Option<String>,
+    /// The subagent runs in the background: its call ends when it starts, and
+    /// the turn ends when it is done.
+    pub background: bool,
     /// The call that launched the subagent that made this call.
     pub parent: Option<String>,
 }
@@ -168,6 +180,8 @@ pub struct ToolUpdate {
     pub exit_code: Option<i32>,
     pub locations: Option<Vec<PathBuf>>,
     pub subagent: Option<String>,
+    pub prompt: Option<String>,
+    pub background: bool,
     pub parent: Option<String>,
 }
 
@@ -229,6 +243,11 @@ pub enum Update {
     UserChunk(Message),
     AgentChunk(Message),
     ThoughtChunk(Message),
+    /// A part of what the subagent launched by the call `parent` says.
+    SubagentChunk {
+        parent: String,
+        chunk: Message,
+    },
     /// Creates the tool call or changes the one with the same id.
     Tool(ToolUpdate),
     /// Replaces the plan of the turn.
@@ -355,10 +374,11 @@ impl Chat {
 
     /// The tool call that launched the subagent which made the call at `index`.
     pub fn parent(&self, index: usize) -> Option<usize> {
-        let Some(Entry::Tool(tool)) = self.entries.get(index) else {
-            return None;
+        let parent = match self.entries.get(index)? {
+            Entry::Tool(tool) => tool.parent.as_deref()?,
+            Entry::Subagent { parent, .. } => parent,
+            _ => return None,
         };
-        let parent = tool.parent.as_deref()?;
         self.entries
             .iter()
             .position(|entry| matches!(entry, Entry::Tool(tool) if tool.id == parent))
@@ -372,9 +392,65 @@ impl Chat {
         })
     }
 
+    /// What the subagent launched by the call `id` did and said, in order.
+    pub fn subagent_entries<'a>(&'a self, id: &'a str) -> impl Iterator<Item = usize> + 'a {
+        (0..self.entries.len()).filter(move |index| match &self.entries[*index] {
+            Entry::Tool(tool) => tool.parent.as_deref() == Some(id) && tool.id != id,
+            Entry::Subagent { parent, .. } => parent == id,
+            _ => false,
+        })
+    }
+
     pub fn running_subagents(&self) -> usize {
-        let running = |entry: &&Entry| matches!(entry, Entry::Tool(tool) if tool.subagent.is_some() && !tool.status.is_finished());
-        self.entries.iter().filter(running).count()
+        (0..self.entries.len())
+            .filter(|index| self.subagent_runs(*index))
+            .count()
+    }
+
+    /// Whether the entry at `index` launched a subagent that still runs. One in the
+    /// background runs until the turn that launched it ends, and one resumed in a
+    /// later turn runs until that turn ends.
+    pub fn subagent_runs(&self, index: usize) -> bool {
+        let Some(Entry::Tool(tool)) = self.entries.get(index) else {
+            return false;
+        };
+        let resumed = || {
+            index < self.turn_start
+                && (self.subagent_entries(&tool.id)).any(|entry| entry >= self.turn_start)
+        };
+        tool.subagent.is_some()
+            && (!tool.status.is_finished()
+                || tool.status == ToolStatus::Done
+                    && self.is_running()
+                    && (tool.background && index >= self.turn_start || resumed()))
+    }
+
+    /// Whether the agent works or waits for the user, and not just for its
+    /// subagents in the background. Only then a new message waits for the turn.
+    pub fn is_busy(&self) -> bool {
+        self.is_running() && !self.waits_on_subagents()
+    }
+
+    /// The turn only waits for subagents in the background: what the agent
+    /// started itself is done.
+    fn waits_on_subagents(&self) -> bool {
+        // A subagent that runs after its launch call is done runs in the background.
+        let background = |index: usize| match &self.entries[index] {
+            Entry::Tool(tool) => tool.status.is_finished() && self.subagent_runs(index),
+            _ => false,
+        };
+        let main_runs = |entry: &Entry| match entry {
+            Entry::Tool(tool) => tool.parent.is_none() && !tool.status.is_finished(),
+            _ => false,
+        };
+        // A question for the user makes the state NeedsYou.
+        self.state == SessionState::Working
+            && (0..self.entries.len()).any(background)
+            && !self.entries[self.turn_start..].iter().any(main_runs)
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(self.state, SessionState::Working | SessionState::NeedsYou)
     }
 
     /// The last thing that Claude said.
@@ -408,6 +484,9 @@ impl Chat {
             Update::UserChunk(_) | Update::AgentChunk(_) | Update::ThoughtChunk(_) => {
                 self.entries.len().checked_sub(1)
             }
+            Update::SubagentChunk { parent, .. } => {
+                self.subagent_text(parent).or(Some(self.entries.len()))
+            }
             Update::PromptSent(_)
             | Update::FormRequested(_)
             | Update::Queued { .. }
@@ -417,6 +496,7 @@ impl Chat {
         let first = first.unwrap_or(self.entries.len());
         match update {
             Update::PromptSent(message) => {
+                self.turn_start = self.entries.len();
                 self.entries.push(Entry::User(message));
                 self.state = SessionState::Working;
             }
@@ -451,6 +531,18 @@ impl Chat {
                     message.text += &chunk.text;
                 }
                 _ => self.entries.push(Entry::Thought(chunk)),
+            },
+            Update::SubagentChunk { parent, chunk } => match self.subagent_text(&parent) {
+                Some(index) => {
+                    let Entry::Subagent { message, .. } = &mut self.entries[index] else {
+                        unreachable!("subagent_text finds a subagent's message");
+                    };
+                    message.text += &chunk.text;
+                }
+                None => self.entries.push(Entry::Subagent {
+                    parent,
+                    message: chunk,
+                }),
             },
             Update::Tool(update) => self.update_tool(update),
             Update::Plan(steps) => self.set_plan(steps),
@@ -499,6 +591,15 @@ impl Chat {
         }
     }
 
+    /// The message that a chunk of the subagent launched by `parent` continues:
+    /// its last entry, when that is a message.
+    fn subagent_text(&self, parent: &str) -> Option<usize> {
+        let last = self.subagent_entries(parent).last()?;
+        // A subagent resumed in a later turn starts a new text.
+        (last >= self.turn_start && matches!(self.entries[last], Entry::Subagent { .. }))
+            .then_some(last)
+    }
+
     fn update_tool(&mut self, update: ToolUpdate) {
         let known = self.entries.iter_mut().find_map(|entry| match entry {
             Entry::Tool(tool) if tool.id == update.id => Some(tool),
@@ -517,6 +618,8 @@ impl Chat {
             output: None,
             locations: Vec::new(),
             subagent: None,
+            prompt: None,
+            background: false,
             parent: None,
         };
         tool.update(update);
@@ -662,6 +765,8 @@ impl ToolCall {
             exit_code,
             locations,
             subagent,
+            prompt,
+            background,
             parent,
         } = update;
         if output.is_some() || exit_code.is_some() {
@@ -694,6 +799,10 @@ impl ToolCall {
         if subagent.is_some() {
             self.subagent = subagent;
         }
+        if prompt.is_some() {
+            self.prompt = prompt;
+        }
+        self.background |= background;
         if parent.is_some() {
             self.parent = parent;
         }
@@ -712,6 +821,93 @@ mod tests {
             text: text.into(),
             ..Message::default()
         }
+    }
+
+    #[test]
+    fn a_subagent_in_the_background_runs_until_its_turn_ends() {
+        let mut chat = Chat::default();
+        let launch = ToolUpdate {
+            subagent: Some("Explore".into()),
+            background: true,
+            ..tool("agent", ToolStatus::Done)
+        };
+        chat.apply(Update::PromptSent("look".into()));
+        chat.apply(Update::Tool(launch));
+        assert!(chat.subagent_runs(1) && chat.running_subagents() == 1);
+        assert!(!chat.is_busy(), "the agent only waits for its subagent");
+
+        chat.apply(Update::Tool(tool("bash", ToolStatus::Running)));
+        assert!(chat.is_busy(), "the agent works again");
+        chat.apply(Update::Tool(tool("bash", ToolStatus::Done)));
+        chat.apply(Update::TurnEnded(TurnEnd::Done));
+        assert!(!chat.subagent_runs(1) && chat.running_subagents() == 0);
+
+        chat.apply(Update::PromptSent("again".into()));
+        assert!(!chat.subagent_runs(1), "an earlier turn's subagent is done");
+        assert!(chat.is_busy());
+    }
+
+    #[test]
+    fn a_subagent_resumed_in_a_later_turn_runs_again() {
+        let mut chat = Chat::default();
+        let launch = ToolUpdate {
+            subagent: Some("Explore".into()),
+            ..tool("agent", ToolStatus::Done)
+        };
+        let said = |text: &str| Update::SubagentChunk {
+            parent: "agent".into(),
+            chunk: message("sub", text),
+        };
+        chat.apply(Update::PromptSent("look".into()));
+        chat.apply(Update::Tool(launch));
+        chat.apply(said("Half"));
+        chat.apply(Update::TurnEnded(TurnEnd::Done));
+
+        chat.apply(Update::PromptSent("continue".into()));
+        chat.apply(Update::Tool(tool("resume", ToolStatus::Done)));
+        assert_eq!(chat.running_subagents(), 0, "it has not started again yet");
+        assert_eq!(chat.apply(said("Again")), 5..6, "its new text is new");
+        assert!(chat.subagent_runs(1) && chat.running_subagents() == 1);
+        assert!(!chat.is_busy(), "the agent only waits for its subagent");
+
+        chat.apply(Update::TurnEnded(TurnEnd::Done));
+        assert_eq!(chat.running_subagents(), 0);
+    }
+
+    #[test]
+    fn a_subagent_says_its_text_apart_from_the_chat() {
+        let mut chat = Chat::default();
+        let said = |text: &str| Update::SubagentChunk {
+            parent: "agent".into(),
+            chunk: message("sub", text),
+        };
+        let launch = ToolUpdate {
+            subagent: Some("Explore".into()),
+            prompt: Some("Find the bug".into()),
+            ..tool("agent", ToolStatus::Running)
+        };
+        let child = ToolUpdate {
+            parent: Some("agent".into()),
+            ..tool("read", ToolStatus::Done)
+        };
+        chat.apply(Update::Tool(launch));
+        assert_eq!(chat.apply(said("Look")), 1..2);
+        assert_eq!(chat.apply(said("ing")), 1..2);
+        chat.apply(Update::Tool(child));
+        chat.apply(said("Found it"));
+        chat.apply(Update::AgentChunk(message("answer", "Fixed")));
+
+        let text = |index: usize| match &chat.entries()[index] {
+            Entry::Subagent { message, .. } => message.text.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((text(1), text(3)), ("Looking".into(), "Found it".into()));
+        assert_eq!(
+            chat.subagent_entries("agent").collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!((chat.parent(1), chat.parent(3)), (Some(0), Some(0)));
+        assert_eq!(chat.last_agent_text(), Some("Fixed"));
     }
 
     fn tool(id: &str, status: ToolStatus) -> ToolUpdate {
@@ -886,6 +1082,8 @@ mod tests {
                 output: None,
                 locations: vec!["/work/a.rs".into()],
                 subagent: None,
+                prompt: None,
+                background: false,
                 parent: None,
             })
         );

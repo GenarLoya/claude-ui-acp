@@ -52,6 +52,9 @@ pub struct Project {
     /// The Claude account its sessions use, by id; `None` is the default one.
     #[serde(default)]
     pub account: Option<String>,
+    /// Other folders that its sessions reach; see [`AppState::folders`].
+    #[serde(default)]
+    pub folders: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -67,15 +70,18 @@ pub struct Bot {
     pub avatar: Option<String>,
     #[serde(default)]
     pub muted: bool,
-    /// The session that opening the bot resumes.
+    /// The home chat: the session that opening the bot resumes.
     #[serde(default)]
     pub primary_session: Option<String>,
-    /// Sessions that "New chat" replaced.
+    /// Its other chats, newest first.
     #[serde(default)]
     pub older_sessions: Vec<String>,
     /// The Claude account its sessions use, by id; `None` is the default one.
     #[serde(default)]
     pub account: Option<String>,
+    /// Other folders that its sessions reach; see [`AppState::folders`].
+    #[serde(default)]
+    pub folders: Vec<PathBuf>,
 }
 
 /// What a chat belongs to.
@@ -171,6 +177,8 @@ pub struct Layout {
     pub section: Section,
     /// The project that shows in the Projects section.
     pub project: Option<PathBuf>,
+    /// The id of the bot that shows in the Bots section.
+    pub bot: Option<String>,
     /// The tabs of the space that shows; see [`Layout::space`].
     pub tabs: Vec<Tab>,
     /// Index into `tabs`.
@@ -184,11 +192,15 @@ pub struct Layout {
     legacy_active_tab: Option<usize>,
 }
 
-/// Whose tabs show together: the bots, or one project.
+/// Whose tabs show together: one bot, or one project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "path", rename_all = "snake_case")]
 pub enum Space {
+    /// Older versions kept the tabs of all bots together; see
+    /// [`Layout::sort_tabs`].
     Bots,
+    /// The id of a bot.
+    Bot(String),
     Project(PathBuf),
 }
 
@@ -219,6 +231,7 @@ impl Default for Layout {
             right_tab: RightTab::Git,
             section: Section::Projects,
             project: None,
+            bot: None,
             tabs: Vec::new(),
             active_tab: None,
             hidden: Vec::new(),
@@ -285,20 +298,26 @@ pub enum Tab {
 const UNSTARTED: &str = "new-";
 
 impl Tab {
-    /// The space that the tab goes in. A file or a diff opened in the Bots
-    /// section stays there, as bots work in folders too.
-    pub fn space(&self, section: Section) -> Space {
-        match self {
-            Self::Chat {
-                owner: Owner::Bot(_),
-                ..
-            } => Space::Bots,
-            Self::Chat {
-                owner: Owner::Project(path),
-                ..
-            } => Space::Project(path.clone()),
-            Self::File { .. } | Self::Diff { .. } if section == Section::Bots => Space::Bots,
-            Self::File { project, .. } | Self::Diff { project, .. } => {
+    /// The space that the tab goes in. A file or a diff opened while a bot
+    /// shows (`bot`) stays with it, as bots work in folders too.
+    pub fn space(&self, bot: Option<&String>) -> Space {
+        match (self, bot) {
+            (
+                Self::Chat {
+                    owner: Owner::Bot(id),
+                    ..
+                },
+                _,
+            )
+            | (Self::File { .. } | Self::Diff { .. }, Some(id)) => Space::Bot(id.clone()),
+            (
+                Self::Chat {
+                    owner: Owner::Project(path),
+                    ..
+                },
+                _,
+            ) => Space::Project(path.clone()),
+            (Self::File { project, .. } | Self::Diff { project, .. }, None) => {
                 Space::Project(project.clone())
             }
         }
@@ -321,22 +340,25 @@ impl Tab {
 }
 
 impl Layout {
-    /// The space whose tabs show; none in the Projects section without a project.
+    /// The space whose tabs show; none in a section without a bot or project.
     pub fn space(&self) -> Option<Space> {
-        match self.section {
-            Section::Bots => Some(Space::Bots),
+        self.space_of(self.section)
+    }
+
+    fn space_of(&self, section: Section) -> Option<Space> {
+        match section {
+            Section::Bots => self.bot.clone().map(Space::Bot),
             Section::Projects => self.project.clone().map(Space::Project),
         }
     }
 
     /// Brings back the tabs of `section`, as they were.
     pub fn show(&mut self, section: Section) {
-        match (section, self.project.clone()) {
-            (Section::Bots, _) => self.show_space(Space::Bots),
-            (Section::Projects, Some(project)) => self.show_space(Space::Project(project)),
-            (Section::Projects, None) => {
+        match self.space_of(section) {
+            Some(space) => self.show_space(space),
+            None => {
                 self.hide_tabs();
-                self.section = Section::Projects;
+                self.section = section;
             }
         }
     }
@@ -349,6 +371,10 @@ impl Layout {
         self.hide_tabs();
         match &space {
             Space::Bots => self.section = Section::Bots,
+            Space::Bot(id) => {
+                self.section = Section::Bots;
+                self.bot = Some(id.clone());
+            }
             Space::Project(path) => {
                 self.section = Section::Projects;
                 self.project = Some(path.clone());
@@ -373,7 +399,7 @@ impl Layout {
             Some(_) => {}
             None => {
                 for (index, tab) in tabs.into_iter().enumerate() {
-                    let space = tab.space(self.section);
+                    let space = tab.space(None);
                     self.hide(space, tab, active == Some(index));
                 }
             }
@@ -411,7 +437,8 @@ impl Layout {
     }
 
     /// Puts each tab in the space it belongs to. Older versions kept the tabs
-    /// of all projects together, and earlier also those of the bots.
+    /// of all bots together, those of all projects together, and earlier
+    /// also both.
     pub fn sort_tabs(&mut self) {
         let other = match self.section {
             Section::Bots => Section::Projects,
@@ -425,24 +452,40 @@ impl Layout {
             .into_iter()
             .enumerate();
         let legacy = legacy.map(|(index, tab)| (other, tab, legacy_active == Some(index)));
-        let all: Vec<_> = tabs.chain(legacy).collect();
-        // Without a project, the Projects section shows the one of its active tab.
+        let mut all: Vec<_> = tabs.chain(legacy).collect();
+        let (bots, hidden) = std::mem::take(&mut self.hidden)
+            .into_iter()
+            .partition(|hidden| hidden.space == Space::Bots);
+        self.hidden = hidden;
+        for bots in bots {
+            let tabs = bots.tabs.into_iter().enumerate();
+            all.extend(
+                tabs.map(|(index, tab)| (Section::Bots, tab, bots.active_tab == Some(index))),
+            );
+        }
+        // Without one, a section shows the project or bot of its active tab.
         if self.project.is_none() {
-            let projects = all.iter().filter_map(|(section, tab, active)| {
-                let Space::Project(path) = tab.space(*section) else {
+            self.project = shown(all.iter().filter_map(|(section, tab, active)| {
+                let Space::Project(path) = tab.space(None) else {
                     return None;
                 };
                 (*section == Section::Projects).then_some((path, *active))
-            });
-            let projects: Vec<_> = projects.collect();
-            let shown = projects
-                .iter()
-                .find(|(_, active)| *active)
-                .or(projects.first());
-            self.project = shown.map(|(path, _)| path.clone());
+            }));
+        }
+        if self.bot.is_none() {
+            self.bot = shown(all.iter().filter_map(|(_, tab, active)| match tab {
+                Tab::Chat {
+                    owner: Owner::Bot(id),
+                    ..
+                } => Some((id.clone(), *active)),
+                _ => None,
+            }));
         }
         for (section, tab, active) in all {
-            let space = tab.space(section);
+            let bot = (section == Section::Bots)
+                .then_some(self.bot.as_ref())
+                .flatten();
+            let space = tab.space(bot);
             self.hide(space, tab, active);
         }
         if let Some(space) = self.space()
@@ -456,7 +499,10 @@ impl Layout {
     /// Activates `tab` in the tabs of its space, adding it at the end unless
     /// it is already open.
     pub fn open_tab(&mut self, tab: Tab) {
-        self.show_space(tab.space(self.section));
+        let bot = (self.section == Section::Bots)
+            .then_some(self.bot.as_ref())
+            .flatten();
+        self.show_space(tab.space(bot));
         let index = self
             .tabs
             .iter()
@@ -541,9 +587,29 @@ impl Layout {
         self.hidden.retain(|hidden| !hidden.tabs.is_empty());
     }
 
+    /// Closes the tabs of `space`; a section that showed it shows nothing.
+    pub fn close_space(&mut self, space: &Space) {
+        self.hidden.retain(|hidden| hidden.space != *space);
+        if self.space().as_ref() == Some(space) {
+            (self.tabs, self.active_tab) = (Vec::new(), None);
+        }
+        match space {
+            Space::Bot(id) if self.bot.as_ref() == Some(id) => self.bot = None,
+            Space::Project(path) if self.project.as_ref() == Some(path) => self.project = None,
+            _ => {}
+        }
+    }
+
     fn retain_tabs(&mut self, keep: impl FnMut(&Tab) -> bool) {
         retain(&mut self.tabs, &mut self.active_tab, keep);
     }
+}
+
+/// The first item that is active, or else the first one.
+fn shown<T>(items: impl Iterator<Item = (T, bool)>) -> Option<T> {
+    let items: Vec<_> = items.collect();
+    let index = items.iter().position(|(_, active)| *active).unwrap_or(0);
+    items.into_iter().nth(index).map(|(item, _)| item)
 }
 
 /// Keeps the active tab active, or else activates the one that takes its place.
@@ -662,6 +728,7 @@ mod tests {
                 muted: true,
                 archived: vec!["s9".into()],
                 account: None,
+                folders: vec!["/work/docs".into()],
             }],
             bots: vec![Bot {
                 id: "bot-1".into(),
@@ -674,6 +741,7 @@ mod tests {
                 primary_session: Some("session-2".into()),
                 older_sessions: vec!["session-1".into()],
                 account: None,
+                folders: Vec::new(),
             }],
             settings: Settings {
                 adapter_path: Some("/opt/claude-agent-acp".into()),
@@ -947,6 +1015,49 @@ mod tests {
         layout.show_space(Space::Project("/b".into()));
         assert_eq!(layout.tabs, [chat("/b", "2")]);
         assert_eq!(layout.all_tabs().count(), 3);
+    }
+
+    #[test]
+    fn each_bot_has_its_own_tabs() {
+        let chat = |bot: &str, id: &str| Tab::Chat {
+            owner: Owner::Bot(bot.into()),
+            session_id: id.into(),
+        };
+        let file = Tab::File {
+            project: "/p".into(),
+            path: "/p/a".into(),
+        };
+        let mut layout = Layout::default();
+        layout.open_tab(chat("a", "1"));
+        layout.open_tab(file.clone());
+        assert_eq!(
+            layout.tabs,
+            [chat("a", "1"), file.clone()],
+            "a file stays with the bot"
+        );
+        layout.open_tab(chat("b", "2"));
+        assert_eq!(layout.tabs, [chat("b", "2")]);
+        layout.show(Section::Projects);
+        layout.show(Section::Bots);
+        assert_eq!(layout.bot.as_deref(), Some("b"));
+
+        layout.close_space(&Space::Bot("a".into()));
+        assert_eq!(layout.all_tabs().count(), 1);
+        layout.close_space(&Space::Bot("b".into()));
+        assert_eq!((layout.bot.as_ref(), layout.tabs.len()), (None, 0));
+    }
+
+    #[test]
+    fn sorts_the_tabs_of_all_bots_of_older_versions_into_spaces() {
+        let older = r#"{"section":"projects","hidden":[{"space":{"kind":"bots"},"tabs":[
+                {"kind":"chat","owner":{"bot":"a"},"session_id":"1"},
+                {"kind":"chat","owner":{"bot":"b"},"session_id":"2"}],"active_tab":1}]}"#;
+        let mut layout: Layout = serde_json::from_str(older).unwrap();
+        layout.sort_tabs();
+        assert_eq!(layout.bot.as_deref(), Some("b"));
+        layout.show(Section::Bots);
+        assert!(matches!(&layout.tabs[..], [Tab::Chat { session_id, .. }] if session_id == "2"));
+        assert_eq!(layout.all_tabs().count(), 2);
     }
 
     #[test]

@@ -69,7 +69,7 @@ fn git(folder: &Path) -> Command {
 }
 
 /// The error is what git wrote.
-fn run(command: &mut Command, input: Option<&str>) -> Result<Vec<u8>, String> {
+fn run(command: &mut Command, input: Option<&[u8]>) -> Result<Vec<u8>, String> {
     if input.is_some() {
         command.stdin(Stdio::piped());
     }
@@ -78,7 +78,7 @@ fn run(command: &mut Command, input: Option<&str>) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("cannot run git: {error}"))?;
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
         // When git ends without reading, its own error is the one to show.
-        let _ = stdin.write_all(input.as_bytes());
+        let _ = stdin.write_all(input);
     }
     let output = child
         .wait_with_output()
@@ -237,16 +237,22 @@ fn parse_numstat(output: &[u8]) -> HashMap<PathBuf, Counts> {
     counts
 }
 
+/// The paths go to git's input, as Windows cuts a long command line short.
 fn with_paths<'a>(
     root: &Path,
     arguments: &[&str],
     changes: impl IntoIterator<Item = &'a Change>,
 ) -> Result<(), String> {
-    let paths: Vec<_> = changes.into_iter().flat_map(Change::paths).collect();
+    let mut paths = Vec::new();
+    for path in changes.into_iter().flat_map(Change::paths) {
+        paths.extend_from_slice(path.as_os_str().as_encoded_bytes());
+        paths.push(0);
+    }
     if paths.is_empty() {
         return Ok(());
     }
-    run(git(root).args(arguments).arg("--").args(paths), None).map(drop)
+    let from_input = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+    run(git(root).args(arguments).args(from_input), Some(&paths)).map(drop)
 }
 
 pub fn stage<'a>(root: &Path, changes: impl IntoIterator<Item = &'a Change>) -> Result<(), String> {
@@ -264,7 +270,14 @@ pub fn unstage<'a>(
 /// Undoes a change of the working tree. It deletes an untracked file.
 pub fn discard(root: &Path, change: &Change) -> Result<(), String> {
     match change.kind {
-        ChangeKind::Untracked => with_paths(root, &["clean", "--force", "--quiet"], [change]),
+        // `clean` takes no paths from its input, and here only one.
+        ChangeKind::Untracked => run(
+            git(root)
+                .args(["clean", "--force", "--quiet", "--"])
+                .arg(&change.path),
+            None,
+        )
+        .map(drop),
         _ => with_paths(root, &["restore"], [change]),
     }
 }
@@ -272,7 +285,7 @@ pub fn discard(root: &Path, change: &Change) -> Result<(), String> {
 pub fn commit(root: &Path, message: &str) -> Result<(), String> {
     run(
         git(root).args(["commit", "--quiet", "--file", "-"]),
-        Some(message),
+        Some(message.as_bytes()),
     )
     .map(drop)
 }

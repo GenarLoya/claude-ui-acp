@@ -1,6 +1,6 @@
 //! The dialogs that the sidebar and the status bar open.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use domain::state::{LeftTab, Owner, Project, Space};
 use gpui::{AppContext as _, Context, PathPromptOptions, Window};
@@ -35,6 +35,50 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Lets the user choose other folders for `owner`'s sessions.
+    pub(super) fn pick_folders(&self, owner: Owner, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Add folder".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = paths.await;
+            // The window is closing if this fails.
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(Some(paths))) => this.add_folders(&owner, paths, cx),
+                Ok(Err(error)) => {
+                    this.notice(format!("Cannot open the folder picker: {error}"), cx);
+                }
+                Ok(Ok(None)) | Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
+    /// New sessions of `owner` reach `paths` too, and list their files after `@`.
+    pub(super) fn add_folders(
+        &mut self,
+        owner: &Owner,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        for path in paths {
+            self.state.add_folder(owner, path);
+        }
+        self.update_other_folders(owner, cx);
+        self.save(cx);
+        cx.notify();
+    }
+
+    pub(super) fn remove_folder(&mut self, owner: &Owner, path: &Path, cx: &mut Context<Self>) {
+        self.state.remove_folder(owner, path);
+        self.update_other_folders(owner, cx);
+        self.save(cx);
+        cx.notify();
     }
 
     /// Adds a folder, or selects the project that it already is.
@@ -120,7 +164,6 @@ impl Workspace {
             }
             Owner::Bot(id) => {
                 self.state.remove_bot(id);
-                self.selected_bot = self.selected_bot.take().filter(|selected| selected != id);
             }
         }
         self.tab_changed(window, cx);

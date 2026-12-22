@@ -1,13 +1,15 @@
 //! The chat of one session.
 
 mod parts;
+mod subagent;
 
 use std::{
+    collections::HashSet,
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use domain::{
@@ -76,6 +78,10 @@ struct Row {
     content: Vec<ToolContent>,
     /// Made when the tool call is first shown open.
     bodies: Vec<Body>,
+    /// When the app saw the call's subagent start, and how long it took.
+    started: Option<Instant>,
+    started_at: Option<chrono::DateTime<chrono::Local>>,
+    took: Option<Duration>,
 }
 
 enum Body {
@@ -99,6 +105,14 @@ pub struct ChatView {
     input: Entity<InputBar>,
     /// What to run in a terminal to log in.
     login_command: SharedString,
+    /// The call whose subagent shows in the panel.
+    subagent: Option<String>,
+    /// Whether the panel shows all of the subagent's prompt.
+    prompt_open: bool,
+    /// Whether the list of running subagents shows.
+    running_open: bool,
+    /// The first calls of the runs of a subagent's calls that the user opened.
+    open_calls: HashSet<usize>,
     _subscription: Subscription,
 }
 
@@ -123,6 +137,10 @@ impl ChatView {
             rows: Vec::new(),
             input: cx.new(|cx| InputBar::new(session.clone(), window, cx)),
             login_command,
+            subagent: None,
+            prompt_open: false,
+            running_open: false,
+            open_calls: HashSet::new(),
             _subscription: subscription,
             session,
         };
@@ -182,10 +200,12 @@ impl ChatView {
         };
         let row = &mut self.rows[index];
         match entry {
-            Entry::Agent(message) | Entry::Thought(message) => match &row.text {
-                Some(text) => text.update(cx, |text, cx| text.set_text(&message.text, cx)),
-                None => row.text = Some(markdown(&message.text, cx)),
-            },
+            Entry::Agent(message) | Entry::Thought(message) | Entry::Subagent { message, .. } => {
+                match &row.text {
+                    Some(text) => text.update(cx, |text, cx| text.set_text(&message.text, cx)),
+                    None => row.text = Some(markdown(&message.text, cx)),
+                }
+            }
             Entry::Tool(tool) if row.is_open(&tool) => {
                 if row.content != tool.content {
                     row.bodies = tool.content.iter().map(|it| body(it, cx)).collect();
@@ -357,8 +377,10 @@ impl ChatView {
         ) else {
             return div().into_any_element();
         };
+        // What a subagent does and says shows in its panel.
         if matches!(entry, Entry::Tool(tool) if tool.parent.is_some())
             && self.session.read(cx).chat().parent(index).is_some()
+            || matches!(entry, Entry::Subagent { .. })
             || self.is_folded(index, cx)
         {
             return div().into_any_element();
@@ -394,7 +416,14 @@ impl ChatView {
                     }))
                     .into_any_element()
             }
+            Entry::Tool(tool) if tool.subagent.is_some() => {
+                let tool = self.shown_subagent(index, tool, cx);
+                self.rows[index].time(&tool);
+                self.render_subagent_card(index, &tool, cx)
+                    .into_any_element()
+            }
             Entry::Tool(tool) => self.render_tool(index, tool, row, cx).into_any_element(),
+            Entry::Subagent { .. } => div().into_any_element(),
             Entry::Plan(steps) => render_plan(steps, cx).into_any_element(),
             Entry::Permission(permission) => match permission_result(permission) {
                 Some(result) => div()
@@ -504,8 +533,6 @@ impl ChatView {
                     .text_color(cx.theme().danger)
                     .child(format!("exit code {code}"))
             }));
-        let chat = self.session.read(cx).chat();
-        let has_children = chat.children(&tool.id).next().is_some();
         // An open diff names its own file.
         let files = tool.locations.iter().enumerate().filter(|(_, path)| {
             !row.bodies.iter().any(|body| {
@@ -516,12 +543,9 @@ impl ChatView {
             .px_3()
             .py_2()
             .gap_1()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius)
             .child(self.render_header(
                 index,
-                (!tool.content.is_empty() || has_children || has_output).then_some(open),
+                (!tool.content.is_empty() || has_output).then_some(open),
                 title,
                 cx,
             ))
@@ -533,13 +557,6 @@ impl ChatView {
                         self.render_file_link(format!("file-{index}-{file}"), path, cx)
                     })),
             )
-            .when(open && has_children, |card| {
-                card.child(
-                    div()
-                        .debug_selector(move || format!("activity-{index}"))
-                        .child(render_children(chat, &tool.id, cx)),
-                )
-            })
             .when(open && has_output, |card| {
                 card.child(self.render_output(index, tool, row, cx))
             })
@@ -779,6 +796,7 @@ impl Render for ChatView {
             this.render_row(index, cx)
         });
         v_flex()
+            .relative()
             .size_full()
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
@@ -796,6 +814,7 @@ impl Render for ChatView {
             }))
             .children(self.render_problem(cx))
             .children(self.render_notices(cx))
+            .children(self.render_running(cx))
             .child(
                 // The input keeps its margin, which matches the padding of the rows.
                 div()
@@ -804,6 +823,8 @@ impl Render for ChatView {
                     .mx_auto()
                     .child(self.input.clone()),
             )
+            // The subagent's drawer rises over the chat.
+            .children(self.render_subagent_panel(cx))
     }
 }
 
@@ -812,8 +833,8 @@ impl Row {
     fn is_open(&self, tool: &ToolCall) -> bool {
         self.open.unwrap_or_else(|| {
             if tool.subagent.is_some() {
-                // Its activity shows while it works, and then only its state.
-                return !tool.status.is_finished();
+                // Its panel shows its report.
+                return true;
             }
             // What a command prints shows while it runs.
             let runs = tool.output.is_some() && !tool.status.is_finished();
@@ -829,31 +850,6 @@ fn ancestors(chat: &Chat, index: usize) -> impl Iterator<Item = usize> {
     std::iter::successors(chat.parent(index), |parent| {
         chat.parent(*parent).filter(|next| next < parent)
     })
-}
-
-/// One line for each call that a subagent made.
-fn render_children(chat: &Chat, id: &str, cx: &App) -> AnyElement {
-    v_flex()
-        .gap_1()
-        .pl_3()
-        .border_l_2()
-        .border_color(cx.theme().border)
-        .text_sm()
-        .children(chat.children(id).filter(|tool| tool.id != id).map(|tool| {
-            v_flex()
-                .gap_1()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .min_w_0()
-                        .child(tool_icon(tool, cx))
-                        .child(div().min_w_0().truncate().child(tool.title.clone())),
-                )
-                .when(tool.subagent.is_some(), |line| {
-                    line.child(render_children(chat, &tool.id, cx))
-                })
-        }))
-        .into_any_element()
 }
 
 fn markdown(text: &str, cx: &mut App) -> Entity<TextViewState> {
@@ -1139,7 +1135,7 @@ mod tests {
         cx.update(gpui_component::init);
         let (events, receiver) = unbounded();
         let (sender, commands) = unbounded();
-        let session = cx.new(|cx| Session::new("/work".into(), sender, receiver, cx));
+        let session = cx.new(|cx| Session::new("/work".into(), Vec::new(), sender, receiver, cx));
         let (view, cx) =
             cx.add_window_view(|window, cx| ChatView::new(session, "login".into(), window, cx));
         let opened = cx.new(|_| Opened {
@@ -1355,46 +1351,154 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_subagent_holds_its_calls_and_closes_when_done(cx: &mut TestAppContext) {
+    fn a_recorded_subagent_in_the_background_leaves_the_chat_free(cx: &mut TestAppContext) {
         let (events, _, _, cx) = open(cx);
-        let tool =
-            |id: &str, status, cx: &mut VisualTestContext, change: &dyn Fn(&mut ToolUpdate)| {
-                let mut update = ToolUpdate {
-                    id: id.into(),
-                    title: Some(id.into()),
-                    status: Some(status),
-                    ..Default::default()
-                };
-                change(&mut update);
-                events
-                    .unbounded_send(Event::Chat(Update::Tool(update)))
-                    .unwrap();
-                settle(cx);
+        let session_id = "s".into();
+        events.unbounded_send(Event::Opened { session_id }).unwrap();
+        let transcript = include_str!("../../tests/fixtures/acp/background_subagent.jsonl");
+        // Up to the end of the subagent's command, while the turn waits for it.
+        for line in transcript
+            .lines()
+            .take_while(|line| !line.contains("terminal_exit"))
+        {
+            let line: serde_json::Value = serde_json::from_str(line).unwrap();
+            let (message, params) = (&line["message"], &line["message"]["params"]);
+            let event = match message["method"].as_str() {
+                Some("session/prompt") => {
+                    let text = params["prompt"][0]["text"].as_str().unwrap();
+                    Some(Event::Chat(Update::PromptSent(text.into())))
+                }
+                Some(method) if line["from"] == "agent" => {
+                    crate::adapters::acp::translate::notification(method, params)
+                }
+                _ => None,
             };
+            if let Some(event) = event {
+                events.unbounded_send(event).unwrap();
+            }
+        }
+        settle(cx);
+        assert!(cx.debug_bounds("running-badge").is_some());
+        assert!(
+            cx.debug_bounds("running").is_some(),
+            "the card has the loader"
+        );
+        assert!(cx.debug_bounds("stop").is_none() && cx.debug_bounds("send").is_some());
+    }
+
+    #[gpui::test]
+    fn a_subagent_in_the_background_leaves_the_chat_free(cx: &mut TestAppContext) {
+        let (events, _, _, cx) = open(cx);
+        let send = |update, cx: &mut VisualTestContext| {
+            events.unbounded_send(Event::Chat(update)).unwrap();
+            settle(cx);
+        };
+        send(Update::PromptSent("make a pdf".into()), cx);
+        assert!(cx.debug_bounds("stop").is_some());
+        // Its call ends as it starts, and the turn waits for it.
+        send(
+            Update::Tool(ToolUpdate {
+                id: "agent".into(),
+                title: Some("PDF".into()),
+                status: Some(ToolStatus::Done),
+                subagent: Some("typst".into()),
+                background: true,
+                ..Default::default()
+            }),
+            cx,
+        );
+        send(Update::AgentChunk(chunk("It is working on it.")), cx);
+        assert!(cx.debug_bounds("running-badge").is_some());
+        assert!(
+            cx.debug_bounds("running").is_some(),
+            "the card has the loader"
+        );
+        assert!(cx.debug_bounds("stop").is_none() && cx.debug_bounds("send").is_some());
+
+        send(Update::TurnEnded(TurnEnd::Done), cx);
+        assert!(cx.debug_bounds("running-badge").is_none());
+        assert!(cx.debug_bounds("running").is_none());
+    }
+
+    #[gpui::test]
+    fn a_subagent_shows_as_a_card_that_opens_its_panel(cx: &mut TestAppContext) {
+        let (events, _, _, cx) = open(cx);
+        let send = |update, cx: &mut VisualTestContext| {
+            events.unbounded_send(Event::Chat(update)).unwrap();
+            settle(cx);
+        };
+        let tool = |id: &str, status, change: &dyn Fn(&mut ToolUpdate)| {
+            let mut update = ToolUpdate {
+                id: id.into(),
+                title: Some(id.into()),
+                status: Some(status),
+                ..Default::default()
+            };
+            change(&mut update);
+            Update::Tool(update)
+        };
         let height = |entry: &'static str, cx: &mut VisualTestContext| {
             cx.debug_bounds(entry)
                 .map_or(px(0.), |bounds| bounds.size.height)
         };
-        let launch = |update: &mut ToolUpdate| update.subagent = Some("Explore".into());
+        let launch = |update: &mut ToolUpdate| {
+            update.subagent = Some("Explore".into());
+            update.prompt = Some("Find the bug".into());
+        };
         let child = |update: &mut ToolUpdate| update.parent = Some("agent".into());
-        tool("agent", ToolStatus::Running, cx, &launch);
-        let alone = height("entry-0", cx);
-        tool("read", ToolStatus::Running, cx, &child);
-        tool("grep", ToolStatus::Running, cx, &child);
-        assert!(cx.debug_bounds("activity-0").is_some());
-        assert!(height("entry-0", cx) > alone);
-        // The calls are only inside the subagent's card, and leave no gap.
+        let said = |text: &str| Update::SubagentChunk {
+            parent: "agent".into(),
+            chunk: chunk(text),
+        };
+        send(tool("agent", ToolStatus::Running, &launch), cx);
+        send(tool("read", ToolStatus::Done, &child), cx);
+        send(tool("grep", ToolStatus::Running, &child), cx);
+        send(said("Found it"), cx);
+        // The calls and words are only in the panel, and leave no gap.
+        assert!(cx.debug_bounds("subagent-0").is_some());
         assert_eq!(
-            (height("entry-1", cx), height("entry-2", cx)),
-            (px(0.), px(0.))
+            (
+                height("entry-1", cx),
+                height("entry-2", cx),
+                height("entry-3", cx)
+            ),
+            (px(0.), px(0.), px(0.))
         );
+        assert!(cx.debug_bounds("subagent-panel").is_none());
 
-        tool("agent", ToolStatus::Done, cx, &|update| {
-            update.content = Some(vec![ToolContent::Text("report".into())]);
-        });
-        assert!(cx.debug_bounds("activity-0").is_none() && cx.debug_bounds("body-0").is_none());
-        click(cx, "header-0");
-        assert!(cx.debug_bounds("activity-0").is_some() && cx.debug_bounds("body-0").is_some());
+        // A badge over the input lists the running subagents.
+        click(cx, "running-badge");
+        click(cx, "running-subagent-0");
+        assert!(cx.debug_bounds("running-list").is_none());
+        // The sheet is its own space under the chat, in place of the input.
+        let sheet = cx.debug_bounds("subagent-panel").unwrap();
+        let card = cx.debug_bounds("subagent-0").unwrap();
+        assert!(card.bottom() <= sheet.top(), "{card:?} {sheet:?}");
+        // Clicking out of the drawer closes it.
+        cx.simulate_click(card.center(), gpui::Modifiers::none());
+        settle(cx);
+        assert!(cx.debug_bounds("subagent-panel").is_none());
+
+        click(cx, "subagent-0");
+        for shown in [
+            "subagent-prompt",
+            "calls-1",
+            "subagent-text-3",
+            "subagent-working",
+        ] {
+            assert!(cx.debug_bounds(shown).is_some(), "{shown}");
+        }
+        assert!(cx.debug_bounds("call-2").is_none());
+        click(cx, "calls-1");
+        assert!(cx.debug_bounds("call-1").is_some() && cx.debug_bounds("call-2").is_some());
+
+        send(tool("agent", ToolStatus::Done, &|_| {}), cx);
+        assert!(cx.debug_bounds("subagent-working").is_none());
+        click(cx, "close-subagent");
+        assert!(cx.debug_bounds("running-badge").is_none());
+        click(cx, "subagent-0");
+        click(cx, "close-subagent");
+        assert!(cx.debug_bounds("subagent-panel").is_none());
     }
 
     #[gpui::test]

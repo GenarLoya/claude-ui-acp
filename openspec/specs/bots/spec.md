@@ -30,11 +30,11 @@ The user SHALL be able to create, edit and delete a bot with a name, a working f
 - **THEN** the bot is removed from the sidebar and store, any running session of it is stopped, and no files in its folder are deleted
 
 ### Requirement: Bot chat
-Each bot SHALL have one primary chat whose session starts in the bot's folder with the bot's role prompt applied as system prompt context and its model selected.
+Each bot SHALL have a home chat, its first session, whose session starts in the bot's folder with the bot's role prompt applied as system prompt context and its model selected.
 
 #### Scenario: Open a bot
 - **WHEN** the user clicks a bot
-- **THEN** its chat tab opens, resuming the bot's last session if one exists, otherwise starting a new one
+- **THEN** its home chat opens, resuming it if it exists, otherwise starting a new one
 
 #### Scenario: Role is applied
 - **WHEN** a new bot session starts
@@ -47,9 +47,20 @@ Each bot item SHALL show its session state indicator, last-activity time and a o
 - **WHEN** a bot's session requests a permission
 - **THEN** the bot item shows the needs-you indicator
 
-### Requirement: Restart a bot chat
-The user SHALL be able to start a fresh session for a bot, which becomes the bot's primary chat. Older sessions SHALL remain listed under the bot.
+### Requirement: Bot tabs
+Each bot SHALL have its own tabs, kept apart from those of the other bots and the projects. Opening a chat of a bot, or a file or diff while a bot shows, SHALL show that bot's tabs and add the tab there. The bot that shows SHALL be remembered across restarts.
+
+#### Scenario: Switching bots
+- **WHEN** the user has a chat of bot A open and opens bot B
+- **THEN** only bot B's tabs show, and opening bot A again shows its tabs as they were
+
+### Requirement: Bot chats
+The user SHALL be able to start more chats for a bot. A bot SHALL list its chats under it like a project lists its sessions, joined to it by tree lines, with the home chat first as "Home Chat" and the others newest first, and SHALL fold and unfold like a project.
 
 #### Scenario: New conversation
 - **WHEN** the user chooses "New chat" on a bot
-- **THEN** a new session starts with the bot's settings and the bot opens it from then on
+- **THEN** a new session starts with the bot's settings and is listed under the home chat, which the bot keeps opening
+
+#### Scenario: Chat actions
+- **WHEN** the user opens the menu of any bot chat, including the home chat
+- **THEN** it offers the same actions as a project session

@@ -65,7 +65,8 @@ impl Claude for FakeClaude {
         let (events, receiver) = unbounded();
         let (sender, commands) = unbounded();
         events.unbounded_send(Event::Features(FEATURES)).unwrap();
-        let session = cx.new(|cx| Session::new(cwd.clone(), sender, receiver, cx));
+        let session =
+            cx.new(|cx| Session::new(cwd.clone(), launch.folders.clone(), sender, receiver, cx));
         self.opened.borrow_mut().push(Opened {
             launch: launch.clone(),
             cwd,
@@ -934,15 +935,18 @@ fn bots_are_created_edited_used_and_deleted(cx: &mut TestAppContext) {
     app.chat(0, ask_permission());
     assert!(app.shows(&format!("needs-you-{id}")));
 
-    // A new chat takes its place, also before its first message.
+    // A new chat goes under the home chat, which the bot keeps opening.
     app.update(|this, window, cx| this.new_chat(Owner::Bot(id.clone()), window, cx));
-    app.click("tab-0");
     app.click("bot-Notes");
-    assert_eq!((app.opened(), app.state().layout.active_tab), (2, Some(1)));
+    assert_eq!((app.opened(), app.state().layout.active_tab), (2, Some(0)));
     app.start(1, "b2", "again");
     let bot = app.saved().bots[0].clone();
-    assert_eq!(bot.primary_session.as_deref(), Some("b2"));
-    assert_eq!(bot.older_sessions, ["b1"]);
+    assert_eq!(bot.primary_session.as_deref(), Some("b1"));
+    assert_eq!(bot.older_sessions, ["b2"]);
+    assert!(app.shows("session-b1") && app.shows("session-b2"));
+    app.click("bot-fold-Notes");
+    assert!(!app.shows("session-b2"), "a bot folds like a project");
+    app.click("bot-fold-Notes");
 
     app.update(|this, window, cx| this.ask_remove_bot(&id, window, cx));
     assert_eq!(app.saved().bots.len(), 1, "it asks first");
@@ -966,7 +970,7 @@ fn a_bot_resumes_its_chat_after_a_restart(cx: &mut TestAppContext) {
             ..Default::default()
         };
         let id = state.save_bot(None, draft).unwrap();
-        state.bot_mut(&id).unwrap().set_primary_session("b1".into());
+        state.bot_mut(&id).unwrap().add_session("b1".into());
     };
     let mut app = Fixture::with(folder(), FakeClaude::default(), with_bot, cx);
     app.click("left-Bots");
@@ -1199,7 +1203,7 @@ fn the_git_panel_stages_commits_and_discards(cx: &mut TestAppContext) {
         app.cx.simulate_input("third");
         app.click("commit");
         app.wait_for("git's error", |app| {
-            app.shows("git-error") && app.shows("Staged-1")
+            app.shows("notice") && app.shows("Staged-1")
         });
         app.click("unstage-all");
         app.wait_for("unstaging", |app| app.shows("Changes-1"));
@@ -1883,10 +1887,11 @@ fn accounts_are_added_in_the_settings_and_chosen_per_bot(cx: &mut TestAppContext
     assert_eq!(settings.accounts.len(), 2);
     assert_eq!(settings.default_account.as_deref(), Some("account-1"));
 
-    // The bot's menu: after "New chat", "Edit bot…" and the default.
+    // The bot's menu: after "New chat", "Edit bot…", "Add folder…" and the
+    // default.
     app.click("left-Bots");
     app.click("bot-menu-Notes");
-    app.pick_item(4);
+    app.pick_item(5);
     let bot = Owner::Bot("bot-1".into());
     let saved = app.saved();
     assert_eq!(saved.chosen_account(&bot), Some("account-2"));
@@ -1906,7 +1911,34 @@ fn accounts_are_added_in_the_settings_and_chosen_per_bot(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn manages_the_current_chat_of_a_bot(cx: &mut TestAppContext) {
+fn the_other_folders_of_a_project_go_to_its_new_sessions(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    let project = app.add_project("app");
+    let docs = app.folder.path().join("docs");
+    fs::create_dir_all(&docs).unwrap();
+    let owner = Owner::Project(project.clone());
+    app.update(|this, _, cx| this.add_folders(&owner, vec![docs.clone(), project.clone()], cx));
+    let expected = std::slice::from_ref(&docs);
+    assert_eq!(app.saved().projects[0].folders, expected, "not its own");
+
+    app.click("new-session-app");
+    assert_eq!(app.claude.opened.borrow()[0].launch.folders, expected);
+    let folders = app.update(|this, _, cx| this.chats[0].session.read(cx).folders().to_vec());
+    assert_eq!(folders, expected, "for the files after @");
+
+    // Files shows it below the project's own files.
+    fs::write(docs.join("guide.md"), "").unwrap();
+    app.click("right-Files");
+    app.click("tree-docs");
+    app.wait_for("guide.md", |app| app.shows("tree-guide.md"));
+
+    app.update(|this, _, cx| this.remove_folder(&owner, &docs, cx));
+    assert!(app.saved().projects[0].folders.is_empty());
+    assert!(!app.shows("tree-docs") && !app.shows("tree-guide.md"));
+}
+
+#[gpui::test]
+fn manages_the_home_chat_of_a_bot(cx: &mut TestAppContext) {
     let with_bot = |state: &mut AppState, folder: &Path| {
         let draft = domain::bot::BotDraft {
             name: "Notes".into(),
@@ -1915,7 +1947,7 @@ fn manages_the_current_chat_of_a_bot(cx: &mut TestAppContext) {
             ..Default::default()
         };
         let id = state.save_bot(None, draft).unwrap();
-        state.bot_mut(&id).unwrap().set_primary_session("b1".into());
+        state.bot_mut(&id).unwrap().add_session("b1".into());
     };
     let claude = FakeClaude {
         past: vec![past("b1", "Chat")],
@@ -1923,12 +1955,8 @@ fn manages_the_current_chat_of_a_bot(cx: &mut TestAppContext) {
     };
     let mut app = Fixture::with(folder(), claude, with_bot, cx);
     app.click("left-Bots");
-    let pick = |app: &mut Fixture, position: usize| {
-        app.click("bot-menu-Notes");
-        // After "New chat" and "Edit bot…".
-        app.pick_item(position + 2);
-    };
-    pick(&mut app, FORK);
+    assert!(app.shows("home-b1"), "the home chat has its own row");
+    app.session_menu("b1", FORK);
     let start = app.claude.opened.borrow()[0].start.clone();
     let (session_id, role) = ("b1".into(), Some("Role".into()));
     assert_eq!(start, Start::Fork { session_id, role });
@@ -1939,15 +1967,54 @@ fn manages_the_current_chat_of_a_bot(cx: &mut TestAppContext) {
         },
     );
     let bot = app.saved().bots[0].clone();
-    assert_eq!(bot.primary_session.as_deref(), Some("b2"));
-    assert_eq!(bot.older_sessions, ["b1"]);
+    assert_eq!(bot.primary_session.as_deref(), Some("b1"));
+    assert_eq!(bot.older_sessions, ["b2"]);
 
-    pick(&mut app, DELETE);
+    app.session_menu("b1", DELETE);
     app.keys("enter");
     assert_eq!(app.saved().bots[0].primary_session, None);
     app.click("bot-Notes");
     let start = app.claude.opened.borrow()[1].start.clone();
     assert!(matches!(start, Start::New { .. }), "{start:?}");
+}
+
+#[gpui::test]
+fn a_chat_moves_to_its_new_account_without_starting_again(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    app.add_project("app");
+    let home = app.folder.path().join("cfg/home");
+    app.update(|this, _, _| {
+        let settings = &mut this.state.settings;
+        settings.save_account(None, "Home", home.clone()).unwrap();
+    });
+    app.click("new-session-app");
+    app.start(0, "s1", "hi");
+    let owner = Owner::Project(app.folder.path().join("app"));
+    let choose = |app: &mut Fixture| {
+        app.update(|this, _, cx| {
+            this.choose_account(&owner, Some("account-1".into()), cx);
+        })
+    };
+    // A running turn ends before the chat moves.
+    choose(&mut app);
+    assert_eq!(app.opened(), 1);
+
+    app.chat(0, Update::TurnEnded(TurnEnd::Done));
+    assert_eq!(app.opened(), 2);
+    let opened = app.claude.opened.borrow();
+    assert_eq!(opened[1].launch.account, Some(home));
+    let (session_id, role) = ("s1".into(), None);
+    assert_eq!(opened[1].start, Start::Reconnect { session_id, role });
+    drop(opened);
+    app.send(
+        1,
+        Event::Opened {
+            session_id: "s1".into(),
+        },
+    );
+    app.cx.simulate_input("again");
+    app.keys("enter");
+    assert_eq!(app.command(1), Some(Command::Prompt("again".into())));
 }
 
 #[gpui::test]

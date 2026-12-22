@@ -219,6 +219,10 @@ Each project and bot SHALL run Claude Code in a Claude account: its own, else th
 - **WHEN** the user adds the accounts Work and Home on the Accounts page of the settings, makes Work the default, and picks Home in a bot's menu
 - **THEN** the bot's new chats run in Home; removing Home takes the bot back to Work, and the folder of Home stays on disk
 
+#### Scenario: Switch an open chat
+- **WHEN** the account of a project or bot changes while one of its chats is open
+- **THEN** the chat goes on with the same session in the new account, once its running turn ends
+
 #### Scenario: Only the login changes
 - **WHEN** the user adds the account Work without a folder
 - **THEN** the app makes its folder, and a chat in Work has the skills, agents and settings of `~/.claude` but asks to log in to Work

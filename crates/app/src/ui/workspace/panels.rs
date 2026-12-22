@@ -47,7 +47,7 @@ impl Workspace {
             }
             None => match self.state.layout.section {
                 Section::Projects => self.state.layout.project.clone(),
-                Section::Bots => self.folder(&Owner::Bot(self.selected_bot.clone()?)),
+                Section::Bots => self.folder(&Owner::Bot(self.state.layout.bot.clone()?)),
             },
         }
     }
@@ -78,19 +78,29 @@ impl Workspace {
             return;
         }
         let git = cx.new(|cx| GitPanel::new(folder.clone(), window, cx));
-        let files = cx.new(|cx| FileTree::new(folder.clone(), cx));
+        let others = self.other_folders(&folder);
+        let files = cx.new(|cx| {
+            let mut files = FileTree::new(folder.clone(), cx);
+            files.set_others(others, cx);
+            files
+        });
         let (git_folder, tree_folder) = (folder.clone(), folder.clone());
         let subscriptions = [
-            cx.subscribe_in(&git, window, move |this, _, event, window, cx| {
-                let GitEvent::OpenDiff { path, staged } = event;
-                let project = git_folder.clone();
-                let tab = state::Tab::Diff {
-                    project,
-                    path: path.clone(),
-                    staged: *staged,
-                };
-                this.open_tab(tab, window, cx);
-            }),
+            cx.subscribe_in(
+                &git,
+                window,
+                move |this, _, event, window, cx| match event {
+                    GitEvent::OpenDiff { path, staged } => {
+                        let tab = state::Tab::Diff {
+                            project: git_folder.clone(),
+                            path: path.clone(),
+                            staged: *staged,
+                        };
+                        this.open_tab(tab, window, cx);
+                    }
+                    GitEvent::Failed(error) => this.notice(error.clone(), cx),
+                },
+            ),
             cx.subscribe_in(
                 &files,
                 window,
@@ -110,6 +120,35 @@ impl Workspace {
                 _subscriptions: subscriptions,
             },
         );
+    }
+
+    /// The other folders of the projects and bots that run in `folder`.
+    fn other_folders(&self, folder: &Path) -> Vec<PathBuf> {
+        let mut others: Vec<PathBuf> = Vec::new();
+        for owner in self.known_owners() {
+            if self.folder(&owner).as_deref() != Some(folder) {
+                continue;
+            }
+            for other in self.state.folders(&owner) {
+                if !others.contains(other) {
+                    others.push(other.clone());
+                }
+            }
+        }
+        others
+    }
+
+    /// Shows the other folders of `owner` in its Files tab.
+    pub(super) fn update_other_folders(&self, owner: &Owner, cx: &mut Context<Self>) {
+        let Some(folder) = self.folder(owner) else {
+            return;
+        };
+        if let Some(panels) = self.project_panels.get(&folder) {
+            let others = self.other_folders(&folder);
+            panels
+                .files
+                .update(cx, |files, cx| files.set_others(others, cx));
+        }
     }
 
     pub(super) fn follow_agents(

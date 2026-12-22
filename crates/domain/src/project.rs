@@ -36,6 +36,7 @@ impl AppState {
                 muted: false,
                 account: None,
                 archived: Vec::new(),
+                folders: Vec::new(),
             });
         }
         is_new

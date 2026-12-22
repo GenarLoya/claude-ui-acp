@@ -14,8 +14,8 @@ use domain::{
 };
 use gpui::{
     AnyElement, App, Context, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
-    px, rgb,
+    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, div,
+    prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
@@ -47,9 +47,26 @@ pub(super) struct SessionRow {
     last_activity: Option<DateTime<Utc>>,
     state: SessionState,
     unseen: Unseen,
+    /// A bot's home chat.
+    home: bool,
 }
 
 /// The sign of a session's state.
+/// The line that joins a row to the tree: ├, or └ for the last row. `trunk`
+/// is how far from the left the tree's vertical line runs.
+fn branch(trunk: Pixels, last: bool, color: Hsla) -> Div {
+    let line = || div().absolute().left(trunk).bg(color);
+    let down = line().top_0().w(px(1.));
+    let down = if last { down.h_1_2() } else { down.bottom_0() };
+    div()
+        .relative()
+        .flex_none()
+        .self_stretch()
+        .w(trunk + px(10.))
+        .child(down)
+        .child(line().top_1_2().w(px(8.)).h(px(1.)))
+}
+
 pub(super) fn state_icon(
     state: SessionState,
     unseen: Unseen,
@@ -100,7 +117,12 @@ impl Workspace {
         let mut by_launch: HashMap<Launch, Vec<PathBuf>> = HashMap::new();
         for owner in &owners {
             if let Some(folder) = self.folder(owner).filter(|folder| folder.is_dir()) {
-                let folders = by_launch.entry(self.launch(owner)).or_default();
+                // The history depends only on how Claude Code runs.
+                let launch = Launch {
+                    folders: Vec::new(),
+                    ..self.launch(owner)
+                };
+                let folders = by_launch.entry(launch).or_default();
                 if !folders.contains(&folder) {
                     folders.push(folder);
                 }
@@ -168,6 +190,7 @@ impl Workspace {
                 last_activity: session.updated_at,
                 state: SessionState::Idle,
                 unseen: Unseen::default(),
+                home: false,
             })
             .collect();
         // A session that does not run any more is not in the list as running.
@@ -193,6 +216,7 @@ impl Workspace {
                     .or(known.and_then(|row| row.last_activity)),
                 state: session.chat().state(),
                 unseen: chat.unseen,
+                home: false,
             });
         }
         // A new session without a time goes first.
@@ -258,68 +282,94 @@ impl Workspace {
         };
         let shown = rows.len() - hidden;
         let folder_owner = owner.clone();
+        // The tree hangs from the middle of the chevron, or of the avatar.
+        let trunk = match owner {
+            Owner::Project(_) => px(14.),
+            Owner::Bot(_) => px(22.),
+        };
+        let branch = |last: bool| branch(trunk, last, cx.theme().border);
+        // Apart from the bot or project above, whose row also highlights.
         v_flex()
-            .pl_4()
-            .children(rows.into_iter().take(shown).map(|row| {
-                let (owner, id) = (owner.clone(), row.id.clone());
-                let selector = format!("session-{}", row.id);
-                let (name, icon) = if self.busy.contains(&row.id) {
-                    ("busy", Spinner::new().xsmall().into_any_element())
-                } else {
-                    state_icon(row.state, row.unseen, cx)
-                };
-                let menu = self.session_items(&owner, &row.id, cx);
-                let dropdown = menu.clone();
-                let menu_id = SharedString::from(format!("session-menu-{}", row.id));
-                let menu_selector = menu_id.to_string();
-                let sign_selector = format!("{name}-{}", row.id);
-                let sign = div()
-                    .flex_none()
-                    .debug_selector(move || sign_selector)
-                    .child(icon);
-                self.row(self.is_active(&row.id), cx)
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector)
-                    .child(sign)
-                    .child(
-                        div()
+            .mt_0p5()
+            .children(
+                rows.into_iter()
+                    .take(shown)
+                    .enumerate()
+                    .map(|(index, row)| {
+                        let (owner, id) = (owner.clone(), row.id.clone());
+                        let selector = format!("session-{}", row.id);
+                        let (name, icon) = match self.busy.contains(&row.id) {
+                            true => ("busy", Spinner::new().xsmall().into_any_element()),
+                            false => match state_icon(row.state, row.unseen, cx) {
+                                ("idle" | "done", _) if row.home => {
+                                    let home = Icon::new(gpui_kit_assets::IconName::House);
+                                    let home =
+                                        home.xsmall().text_color(cx.theme().muted_foreground);
+                                    ("home", home.into_any_element())
+                                }
+                                sign => sign,
+                            },
+                        };
+                        let menu = self.session_items(&owner, &row.id, cx);
+                        let dropdown = menu.clone();
+                        let menu_id = SharedString::from(format!("session-menu-{}", row.id));
+                        let menu_selector = menu_id.to_string();
+                        let sign_selector = format!("{name}-{}", row.id);
+                        let sign = div()
+                            .flex_none()
+                            .debug_selector(move || sign_selector)
+                            .child(icon);
+                        let row_item = self
+                            .row(self.is_active(&row.id), cx)
                             .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .when(row.unseen.get().is_some(), |title| {
-                                title.font_weight(gpui::FontWeight::SEMIBOLD)
-                            })
-                            .child(row.title),
-                    )
-                    .children(
-                        row.last_activity
-                            .map(|time| self.render_time(time, now, cx)),
-                    )
-                    .when(!Layout::is_unstarted(&row.id), |item| {
-                        item.child(
-                            div()
-                                .debug_selector(move || menu_selector)
-                                // Otherwise the click also opens the session.
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation()
-                                })
-                                .child(
-                                    Button::new(menu_id)
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Ellipsis)
-                                        .dropdown_menu(move |it, _, _| dropdown(it)),
-                                ),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_chat(owner.clone(), id.clone(), window, cx);
-                    }))
-                    .context_menu(move |it, _, _| menu(it))
-            }))
+                            .id(SharedString::from(selector.clone()))
+                            .debug_selector(move || selector)
+                            .child(sign)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .when(row.unseen.get().is_some(), |title| {
+                                        title.font_weight(gpui::FontWeight::SEMIBOLD)
+                                    })
+                                    .child(row.title),
+                            )
+                            .children(
+                                row.last_activity
+                                    .map(|time| self.render_time(time, now, cx)),
+                            )
+                            // Its actions wait for the first message.
+                            .child(
+                                div()
+                                    .debug_selector(move || menu_selector)
+                                    // Otherwise the click also opens the session.
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(
+                                        Button::new(menu_id)
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Ellipsis)
+                                            .dropdown_menu(move |it, _, _| dropdown(it)),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_chat(owner.clone(), id.clone(), window, cx);
+                            }))
+                            .context_menu(move |it, _, _| menu(it));
+                        h_flex()
+                            .gap_1()
+                            .child(branch(hidden == 0 && index + 1 == shown))
+                            // Apart from the next row, while the tree line
+                            // runs on through the gap.
+                            .child(div().flex_1().min_w_0().py(px(1.)).child(row_item))
+                    }),
+            )
             .when(hidden > 0, |list| {
                 list.child(
-                    h_flex().child(
+                    h_flex().gap_1().child(branch(true)).child(
                         Button::new(SharedString::from(format!("more-{owner:?}")))
                             .link()
                             .xsmall()
@@ -363,6 +413,36 @@ impl Workspace {
                         // The window is closing if this fails.
                         let _ = this.update(cx, |this, cx| this.toggle_muted(&owner, cx));
                     }),
+            )
+        }
+    }
+
+    /// The other folders of a project or bot, for its menu: one to add, and
+    /// each to remove.
+    fn folder_items(
+        &self,
+        owner: Owner,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu) -> PopupMenu + Clone + use<> {
+        let this = cx.weak_entity();
+        let folders = self.state.folders(&owner).to_vec();
+        move |menu| {
+            let (adder, owner_to_add) = (this.clone(), owner.clone());
+            let menu = menu.separator().label("Other folders");
+            let menu = folders.iter().fold(menu, |menu, folder| {
+                let (this, owner, folder) = (this.clone(), owner.clone(), folder.clone());
+                let label = format!("Remove {}", folder.display());
+                menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                    // The window is closing if this fails.
+                    let _ = this.update(cx, |this, cx| this.remove_folder(&owner, &folder, cx));
+                }))
+            });
+            menu.item(
+                PopupMenuItem::new("Add folder…").on_click(move |_, window, cx| {
+                    let owner = owner_to_add.clone();
+                    // The window is closing if this fails.
+                    let _ = adder.update(cx, |this, cx| this.pick_folders(owner, window, cx));
+                }),
             )
         }
     }
@@ -414,9 +494,15 @@ impl Workspace {
     }
 
     /// Makes `owner` use `account`. Its open sessions keep theirs.
-    fn choose_account(&mut self, owner: &Owner, account: Option<String>, cx: &mut Context<Self>) {
+    pub(super) fn choose_account(
+        &mut self,
+        owner: &Owner,
+        account: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.state.set_account(owner, account);
         self.read_past_sessions(vec![owner.clone()], cx);
+        self.switch_accounts(cx);
         self.save(cx);
         cx.notify();
     }
@@ -436,11 +522,12 @@ impl Workspace {
         let selected = self.active_folder().as_ref() == Some(&project.path);
         let muted_color = cx.theme().muted_foreground;
         let mute = {
-            let (accounts, mute) = (
+            let (folders, accounts, mute) = (
+                self.folder_items(owner.clone(), cx),
                 self.account_items(owner.clone(), cx),
                 self.mute_item(owner.clone(), project.muted, cx),
             );
-            move |menu| mute(accounts(menu))
+            move |menu| mute(accounts(folders(menu)))
         };
         let (this, menu_project) = (cx.weak_entity(), project.clone());
         let (clicked, started, removed) = (owner.clone(), owner.clone(), project.clone());
@@ -569,20 +656,24 @@ impl Workspace {
                     format!("Archived chats ({archived_count})")
                 };
                 item.child(
-                    h_flex().pl_4().debug_selector(move || archived_id).child(
-                        Button::new(SharedString::from(format!(
-                            "archived-{}",
-                            project.path.display()
-                        )))
-                        .link()
-                        .xsmall()
-                        .label(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.archived_shown.remove(&archived_path) {
-                                this.archived_shown.insert(archived_path.clone());
-                            }
-                            cx.notify();
-                        })),
+                    h_flex().pl_4().child(
+                        div().debug_selector(move || archived_id).child(
+                            Button::new(SharedString::from(format!(
+                                "archived-{}",
+                                project.path.display()
+                            )))
+                            .link()
+                            .xsmall()
+                            .label(label)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if !this.archived_shown.remove(&archived_path) {
+                                        this.archived_shown.insert(archived_path.clone());
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        ),
                     ),
                 )
             })
@@ -635,29 +726,26 @@ impl Workspace {
             (state != SessionState::Idle).then(|| state_icon(state, chat.unseen, cx))
         });
         // Also while a file of the bot shows, or nothing.
-        let active = match self.active_tab() {
-            Some(state::Tab::Chat { owner: of, .. }) => *of == owner,
-            _ => {
-                self.state.layout.section == Section::Bots
-                    && self.selected_bot.as_ref() == Some(&bot.id)
-            }
-        };
+        let layout = &self.state.layout;
+        let active = layout.section == Section::Bots && layout.bot.as_ref() == Some(&bot.id);
         let (id, name) = (bot.id.clone(), bot.name.clone());
-        let older: Vec<_> = rows
+        // The home chat goes first, then the others, newest first.
+        let (mut home, others): (Vec<_>, Vec<_>) = rows
             .into_iter()
-            .filter(|row| bot.older_sessions.contains(&row.id))
-            .collect();
-        let unfolded = self.unfolded.contains(&owner);
-        let (older_count, older_owner) = (older.len(), owner.clone());
+            .partition(|row| bot.primary_session.as_ref() == Some(&row.id));
+        for row in &mut home {
+            row.title = "Home Chat".into();
+            row.home = true;
+        }
+        let open = !self.collapsed.contains(&owner);
         let mute = {
-            let (accounts, mute) = (
+            let (folders, accounts, mute) = (
+                self.folder_items(owner.clone(), cx),
                 self.account_items(owner.clone(), cx),
                 self.mute_item(owner.clone(), bot.muted, cx),
             );
-            move |menu| mute(accounts(menu))
+            move |menu| mute(accounts(folders(menu)))
         };
-        let current = bot.primary_session.as_ref();
-        let current = current.map(|id| self.session_items(&owner, id, cx));
         let this = cx.weak_entity();
         let menu_id = bot.id.clone();
         let menu = move |menu: PopupMenu| {
@@ -676,10 +764,6 @@ impl Workspace {
                 .item(item("Edit bot…", |this, id, window, cx| {
                     this.edit_bot(Some(id.to_owned()), window, cx);
                 }));
-            let menu = match &current {
-                Some(current) => current(menu.separator()).separator(),
-                None => menu,
-            };
             mute(menu).item(item("Delete bot…", |this, id, window, cx| {
                 this.ask_remove_bot(id, window, cx)
             }))
@@ -687,6 +771,7 @@ impl Workspace {
         let dropdown = menu.clone();
         let bot_selector = format!("bot-{name}");
         let menu_selector = format!("bot-menu-{name}");
+        let (fold_selector, folded) = (format!("bot-fold-{name}"), owner.clone());
         v_flex()
             .child(
                 self.row(active, cx)
@@ -719,6 +804,30 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .debug_selector(move || fold_selector)
+                            // Otherwise the click also opens the bot.
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!("bot-fold-{}", bot.id)))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(match open {
+                                        true => IconName::ChevronDown,
+                                        false => IconName::ChevronRight,
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if !this.collapsed.remove(&folded) {
+                                            this.collapsed.insert(folded.clone());
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
                             .debug_selector(move || menu_selector)
                             // Otherwise the click also opens the bot.
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
@@ -738,22 +847,12 @@ impl Workspace {
                     }))
                     .context_menu(move |it, _, _| menu(it)),
             )
-            .when(older_count > 0 && !unfolded, |item| {
-                item.child(
-                    h_flex().pl_4().child(
-                        Button::new(SharedString::from(format!("older-{}", bot.id)))
-                            .link()
-                            .xsmall()
-                            .label(format!("Older chats ({older_count})"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.unfolded.insert(older_owner.clone());
-                                cx.notify();
-                            })),
-                    ),
-                )
-            })
-            .when(unfolded, |item| {
-                item.child(self.render_sessions(&owner, older, cx))
+            .when(open, |item| {
+                item.child(self.render_sessions(
+                    &owner,
+                    home.into_iter().chain(others).collect(),
+                    cx,
+                ))
             })
     }
 
