@@ -1247,7 +1247,10 @@ mod tests {
         assert!(icon.top() - title.top() < px(8.), "{icon:?} {title:?}");
         send(Event::Chat(Update::Tool(run(ToolStatus::Done))), cx);
         assert!(cx.debug_bounds("running").is_none());
-        assert!(cx.debug_bounds("kind-Execute").is_some(), "a done command shows a terminal");
+        assert!(
+            cx.debug_bounds("kind-Execute").is_some(),
+            "a done command shows a terminal"
+        );
         send(Event::Chat(Update::AgentChunk(chunk("All green."))), cx);
         assert!(cx.debug_bounds("entry-1").is_some());
         assert!(cx.debug_bounds("worked-0").is_none());
