@@ -108,6 +108,23 @@ pub struct Settings {
     /// The account of projects and bots that name none; `None` is the one
     /// Claude Code uses on its own.
     pub default_account: Option<String>,
+    pub terminal: TerminalSettings,
+    pub auto_save: AutoSave,
+}
+
+/// When an edited file saves on its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoSave {
+    /// Only with the Save command.
+    #[default]
+    Off,
+    /// A moment after the last change.
+    AfterDelay,
+    /// When the editor loses the focus, also to another window.
+    OnFocusChange,
+    /// When the app's window loses the focus.
+    OnWindowChange,
 }
 
 impl Default for Settings {
@@ -120,6 +137,26 @@ impl Default for Settings {
             appearance: Appearance::default(),
             accounts: Vec::new(),
             default_account: None,
+            terminal: TerminalSettings::default(),
+            auto_save: AutoSave::Off,
+        }
+    }
+}
+
+/// How terminals start and look.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalSettings {
+    /// The program and its arguments; `None` is the platform's shell.
+    pub shell: Option<String>,
+    pub font_size: f32,
+}
+
+impl Default for TerminalSettings {
+    fn default() -> Self {
+        Self {
+            shell: None,
+            font_size: Appearance::default().mono_font_size,
         }
     }
 }
@@ -263,6 +300,8 @@ pub enum SettingsPage {
     Subagents,
     /// The settings of the project that shows; see [`Layout::project`].
     Project,
+    Terminal,
+    Editor,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +331,11 @@ pub enum Tab {
         path: PathBuf,
         staged: bool,
     },
+    /// A shell in `folder`; `id` is unique in this run of the app.
+    Terminal {
+        folder: PathBuf,
+        id: u64,
+    },
 }
 
 /// Claude Code's own ids are UUIDs.
@@ -309,7 +353,9 @@ impl Tab {
                 },
                 _,
             )
-            | (Self::File { .. } | Self::Diff { .. }, Some(id)) => Space::Bot(id.clone()),
+            | (Self::File { .. } | Self::Diff { .. } | Self::Terminal { .. }, Some(id)) => {
+                Space::Bot(id.clone())
+            }
             (
                 Self::Chat {
                     owner: Owner::Project(path),
@@ -317,13 +363,19 @@ impl Tab {
                 },
                 _,
             ) => Space::Project(path.clone()),
-            (Self::File { project, .. } | Self::Diff { project, .. }, None) => {
-                Space::Project(project.clone())
-            }
+            (
+                Self::File { project, .. }
+                | Self::Diff { project, .. }
+                | Self::Terminal {
+                    folder: project, ..
+                },
+                None,
+            ) => Space::Project(project.clone()),
         }
     }
 
-    /// The section that a chat belongs to. Files and diffs go with any.
+    /// The section that a chat belongs to. Files, diffs and terminals go with
+    /// any.
     pub fn section(&self) -> Option<Section> {
         match self {
             Self::Chat {
@@ -334,7 +386,7 @@ impl Tab {
                 owner: Owner::Project(_),
                 ..
             } => Some(Section::Projects),
-            Self::File { .. } | Self::Diff { .. } => None,
+            Self::File { .. } | Self::Diff { .. } | Self::Terminal { .. } => None,
         }
     }
 }
@@ -548,12 +600,14 @@ impl Layout {
     }
 
     /// Drops the tabs that a restart cannot bring back: files that `exists`
-    /// rejects, and chats without a message, which Claude Code does not keep.
+    /// rejects, chats without a message, which Claude Code does not keep, and
+    /// terminals, whose shells ended with the app.
     pub fn drop_lost_tabs(&mut self, exists: impl Fn(&Path) -> bool) {
         self.retain_all_tabs(|tab| match tab {
             Tab::File { path, .. } => exists(path),
             Tab::Chat { session_id, .. } => !Self::is_unstarted(session_id),
             Tab::Diff { .. } => true,
+            Tab::Terminal { .. } => false,
         });
     }
 
@@ -1094,5 +1148,38 @@ mod tests {
         assert_eq!(state.layout.left_tab, LeftTab::Projects);
         state.save(&path).unwrap();
         assert!(!fs::read_to_string(&path).unwrap().contains("reminders"));
+    }
+
+    #[test]
+    fn terminals_do_not_come_back_after_a_restart() {
+        let saved = r#"{"section":"projects","project":"/work","tabs":[
+            {"kind":"chat","owner":{"project":"/work"},"session_id":"1"},
+            {"kind":"terminal","folder":"/work","id":1}],"active_tab":1}"#;
+        let mut layout: Layout = serde_json::from_str(saved).unwrap();
+        layout.drop_lost_tabs(|_| true);
+        assert_eq!(layout.tabs, [chat("1")]);
+        assert_eq!(layout.active_tab, Some(0));
+    }
+
+    #[test]
+    fn a_terminal_goes_with_its_folder_or_the_bot_that_shows() {
+        let terminal = Tab::Terminal {
+            folder: "/p".into(),
+            id: 1,
+        };
+        assert_eq!(terminal.space(None), Space::Project("/p".into()));
+        assert_eq!(terminal.space(Some(&"b".into())), Space::Bot("b".into()));
+    }
+
+    #[test]
+    fn settings_of_older_versions_get_the_terminal_defaults() {
+        let older = r#"{"version":1,"settings":{"notify_done":false}}"#;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("state.json");
+        fs::write(&path, older).unwrap();
+        let state = AppState::load(&path).unwrap();
+        assert!(!state.settings.notify_done);
+        assert_eq!(state.settings.terminal, TerminalSettings::default());
+        assert_eq!(state.settings.auto_save, AutoSave::Off);
     }
 }

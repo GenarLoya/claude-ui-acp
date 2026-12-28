@@ -1008,6 +1008,8 @@ mod tests {
         (seen, read.collect())
     }
 
+    // Only the tests that run the fake adapter, on Unix, use it.
+    #[cfg(unix)]
     fn new() -> Start {
         Start::New {
             role: None,
@@ -1015,8 +1017,12 @@ mod tests {
         }
     }
 
+    // Only the tests that run the fake adapter, on Unix, use it.
+    #[cfg(unix)]
     const OPEN: &str = r#"next; answer '{"sessionId":"s"}'; next; "#;
 
+    // Only the tests that run the fake adapter, on Unix, use it.
+    #[cfg(unix)]
     fn picture() -> Message {
         Message {
             id: None,
@@ -1025,6 +1031,8 @@ mod tests {
         }
     }
 
+    // Only the tests that run the fake adapter, on Unix, use it.
+    #[cfg(unix)]
     fn opened(event: &Event) -> bool {
         matches!(event, Event::Opened { .. })
     }

@@ -22,9 +22,9 @@ use domain::{
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClipboardItem, Context, Entity,
     EventEmitter, ExternalPaths, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
-    UniformListScrollHandle, Window, bounce, div, ease_in_out, img, prelude::FluentBuilder as _,
-    px,
+    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _,
+    Subscription, UniformListScrollHandle, Window, bounce, div, ease_in_out, img,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
@@ -40,6 +40,7 @@ use gpui_component::{
 use similar::TextDiff;
 
 use super::{
+    image_viewer::open_image,
     input_bar::{InputBar, picture},
     question::Question,
 };
@@ -113,6 +114,10 @@ pub struct ChatView {
     running_open: bool,
     /// The first calls of the runs of a subagent's calls that the user opened.
     open_calls: HashSet<usize>,
+    /// The message just copied, marked for a moment.
+    copied: Option<usize>,
+    /// Redraws "Working for" each second while the agent works.
+    ticking: Option<gpui::Task<()>>,
     _subscription: Subscription,
 }
 
@@ -141,6 +146,8 @@ impl ChatView {
             prompt_open: false,
             running_open: false,
             open_calls: HashSet::new(),
+            copied: None,
+            ticking: None,
             _subscription: subscription,
             session,
         };
@@ -218,8 +225,14 @@ impl ChatView {
                 }
                 row.output = Rc::new(lines);
             }
-            Entry::User(message) if row.images.len() != message.images.len() => {
-                row.images = message.images.iter().map(picture).collect();
+            Entry::User(message) => {
+                if row.images.len() != message.images.len() {
+                    row.images = message.images.iter().map(picture).collect();
+                }
+                // Selectable as the answers, but as typed.
+                if row.text.is_none() {
+                    row.text = Some(markdown(&literal(&message.text), cx));
+                }
             }
             Entry::Compaction(compaction) if !compaction.summary.is_empty() => match &row.text {
                 Some(text) => text.update(cx, |text, cx| text.set_text(&compaction.summary, cx)),
@@ -253,6 +266,45 @@ impl ChatView {
         })
     }
 
+    /// "Working for 12s" under the last message while the agent itself works,
+    /// not while only its subagents do.
+    fn render_working(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let Some(time) = self.session.read(cx).working_for() else {
+            self.ticking = None;
+            return None;
+        };
+        if self.ticking.is_none() {
+            self.ticking = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        let label = match time {
+            Some(time) => format!("Working for {}", duration(time)),
+            None => "Working".into(),
+        };
+        Some(
+            div()
+                .w_full()
+                .max_w(px(THREAD_WIDTH))
+                .mx_auto()
+                .px_3()
+                .pb_2()
+                .child(
+                    h_flex()
+                        .debug_selector(|| "working-for".into())
+                        .gap_2()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(pulse("working-for", div().child(label))),
+                ),
+        )
+    }
+
     /// "Worked for 4m 29s", which shows and folds the work of a finished turn.
     fn render_worked(&self, user: usize, open: bool, cx: &Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
@@ -277,6 +329,73 @@ impl ChatView {
             .child(label)
             .child(Icon::new(icon).xsmall())
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_work(user, !open, cx)))
+    }
+
+    /// Copy and Reply below a message of the user, at the right, or an answer.
+    fn render_message_actions(
+        &self,
+        index: usize,
+        text: &str,
+        mine: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let (copied, quoted) = (text.to_owned(), text.to_owned());
+        let done = self.copied == Some(index);
+        h_flex()
+            .mt_1()
+            .gap_0p5()
+            .when(mine, |row| row.justify_end())
+            .text_color(cx.theme().muted_foreground)
+            .child(
+                div()
+                    .debug_selector(move || format!("copy-message-{index}"))
+                    .child(
+                        Button::new(("copy-message", index))
+                            .ghost()
+                            .xsmall()
+                            .icon(if done {
+                                IconName::Check
+                            } else {
+                                IconName::Copy
+                            })
+                            .tooltip(if done { "Copied" } else { "Copy" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                                this.mark_copied(index, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("reply-{index}"))
+                    .child(
+                        Button::new(("reply", index))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(gpui_kit_assets::IconName::Reply))
+                            .tooltip("Reply")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.input
+                                    .update(cx, |input, cx| input.reply_to(&quoted, window, cx));
+                            })),
+                    ),
+            )
+    }
+
+    fn mark_copied(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.copied = Some(index);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            this.update(cx, |this, cx| {
+                if this.copied == Some(index) {
+                    this.copied = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn open_link(&self, url: &str, cx: &mut Context<Self>) {
@@ -389,14 +508,21 @@ impl ChatView {
         let muted = cx.theme().muted_foreground;
         let content = match entry {
             Entry::User(message) => v_flex()
-                .child(self.render_user(index, message, row, cx))
+                .child(self.render_user(index, row, cx))
+                .child(self.render_message_actions(index, &message.text, true, cx))
                 .when(work.is_some(), |turn| {
                     turn.child(self.render_worked(index, row.open == Some(true), cx))
                 })
                 .into_any_element(),
-            Entry::Agent(_) => div()
-                .children(row.text.as_ref().map(|text| self.render_text(text, cx)))
-                .into_any_element(),
+            Entry::Agent(message) => {
+                let ends_answer = self.session.read(cx).chat().ends_answer(index);
+                div()
+                    .children(row.text.as_ref().map(|text| self.render_text(text, cx)))
+                    .when(ends_answer, |answer| {
+                        answer.child(self.render_message_actions(index, &message.text, false, cx))
+                    })
+                    .into_any_element()
+            }
             Entry::Thought(message) => {
                 let open = row.open.unwrap_or(false);
                 let has_text = !message.text.trim().is_empty();
@@ -463,33 +589,47 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn render_user(
-        &self,
-        index: usize,
-        message: &domain::chat::Message,
-        row: &Row,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        div()
+    fn render_user(&self, index: usize, row: &Row, cx: &Context<Self>) -> impl IntoElement {
+        let images = row.images.len();
+        v_flex()
+            .gap_2()
             .px_3()
             .py_2()
             .rounded(cx.theme().radius)
             .bg(cx.theme().secondary)
-            .child(message.text.clone())
-            .when(!row.images.is_empty(), |card| {
-                let images = row.images.len();
+            // Thumbnails above the text; a click shows the whole image.
+            .when(images > 0, |card| {
                 card.child(
                     h_flex()
                         .debug_selector(move || format!("images-{index}-{images}"))
                         .flex_wrap()
                         .gap_2()
-                        .children(
-                            row.images
-                                .iter()
-                                .map(|image| img(image.clone()).max_h(px(240.)).max_w_full()),
-                        ),
+                        .children(row.images.iter().enumerate().map(|(at, image)| {
+                            let image = image.clone();
+                            div()
+                                .id(SharedString::from(format!("image-{index}-{at}")))
+                                .debug_selector(move || format!("open-image-{index}-{at}"))
+                                .size(px(80.))
+                                .flex_none()
+                                .overflow_hidden()
+                                .rounded(cx.theme().radius)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .cursor_pointer()
+                                .hover(|it| it.border_color(cx.theme().ring))
+                                .child(
+                                    img(image.clone())
+                                        .size_full()
+                                        .object_fit(gpui::ObjectFit::Cover),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    let title = format!("Image #{}", at + 1);
+                                    open_image(image.clone(), title, window, cx)
+                                })
+                        })),
                 )
             })
+            .children(row.text.as_ref().map(|text| self.render_text(text, cx)))
     }
 
     fn render_tool(
@@ -814,6 +954,7 @@ impl Render for ChatView {
             }))
             .children(self.render_problem(cx))
             .children(self.render_notices(cx))
+            .children(self.render_working(cx))
             .children(self.render_running(cx))
             .child(
                 // The input keeps its margin, which matches the padding of the rows.
@@ -850,6 +991,22 @@ fn ancestors(chat: &Chat, index: usize) -> impl Iterator<Item = usize> {
     std::iter::successors(chat.parent(index), |parent| {
         chat.parent(*parent).filter(|next| next < parent)
     })
+}
+
+/// `text` as Markdown that shows it as typed: no marks, and its line breaks.
+fn literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("  \n"),
+            c if c.is_ascii_punctuation() => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn markdown(text: &str, cx: &mut App) -> Entity<TextViewState> {
@@ -1190,6 +1347,37 @@ mod tests {
         assert_eq!(copied.as_deref().map(str::trim_end), Some("cargo test"));
     }
 
+    #[test]
+    fn a_message_shows_as_typed() {
+        assert_eq!(literal("*a*\n# b"), "\\*a\\*  \n\\# b");
+    }
+
+    #[gpui::test]
+    fn copies_and_replies_to_a_question_and_its_answer(cx: &mut TestAppContext) {
+        let (events, view, _, cx) = open(cx);
+        let send = |update, cx: &mut VisualTestContext| {
+            events.unbounded_send(Event::Chat(update)).unwrap();
+            settle(cx);
+        };
+        send(Update::PromptSent("why?".into()), cx);
+        send(Update::AgentChunk(chunk("Because.\n\nThat's all.")), cx);
+        assert!(cx.debug_bounds("copy-message-0").is_some());
+        assert!(cx.debug_bounds("reply-1").is_none(), "not while it answers");
+        send(Update::TurnEnded(TurnEnd::Done), cx);
+
+        click(cx, "copy-message-1");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("Because.\n\nThat's all."));
+        let marked = view.read_with(cx, |view, _| view.copied);
+        assert_eq!(marked, Some(1), "marked as copied");
+
+        click(cx, "reply-1");
+        let text = view.read_with(cx, |view, cx| {
+            view.input.read(cx).text.read(cx).value().to_string()
+        });
+        assert_eq!(text, "> Because.\n>\n> That's all.\n\n");
+    }
+
     #[gpui::test]
     fn the_input_is_as_wide_as_the_messages(cx: &mut TestAppContext) {
         let (events, _, _, cx) = open(cx);
@@ -1395,6 +1583,7 @@ mod tests {
         };
         send(Update::PromptSent("make a pdf".into()), cx);
         assert!(cx.debug_bounds("stop").is_some());
+        assert!(cx.debug_bounds("working-for").is_some());
         // Its call ends as it starts, and the turn waits for it.
         send(
             Update::Tool(ToolUpdate {
@@ -1414,6 +1603,8 @@ mod tests {
             "the card has the loader"
         );
         assert!(cx.debug_bounds("stop").is_none() && cx.debug_bounds("send").is_some());
+        // Only the subagent works, so the agent does not show as working.
+        assert!(cx.debug_bounds("working-for").is_none());
 
         send(Update::TurnEnded(TurnEnd::Done), cx);
         assert!(cx.debug_bounds("running-badge").is_none());

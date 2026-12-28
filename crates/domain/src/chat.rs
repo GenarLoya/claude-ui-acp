@@ -372,6 +372,23 @@ impl Chat {
         (answer > user + 1).then_some(user + 1..answer)
     }
 
+    /// Whether the entry at `index` ends the answer of a finished turn: the
+    /// last thing Claude said before the next message, or before the end once
+    /// the turn is over.
+    pub fn ends_answer(&self, index: usize) -> bool {
+        if !matches!(self.entries.get(index), Some(Entry::Agent(_))) {
+            return false;
+        }
+        match self.entries[index + 1..]
+            .iter()
+            .find(|entry| matches!(entry, Entry::User(_) | Entry::Agent(_)))
+        {
+            Some(Entry::User(_)) => true,
+            Some(_) => false,
+            None => !matches!(self.state, SessionState::Working | SessionState::NeedsYou),
+        }
+    }
+
     /// The tool call that launched the subagent which made the call at `index`.
     pub fn parent(&self, index: usize) -> Option<usize> {
         let parent = match self.entries.get(index)? {
@@ -995,6 +1012,25 @@ mod tests {
         assert_eq!(chat.work(0), Some(1..3), "a later message ends the turn");
         chat.apply(Update::TurnEnded(TurnEnd::Done));
         assert_eq!(chat.work(4), None);
+    }
+
+    #[test]
+    fn an_answer_ends_at_the_last_thing_claude_said_in_a_finished_turn() {
+        let mut chat = chat([
+            Update::PromptSent("fix it".into()),
+            Update::AgentChunk(message("a", "Looking.")),
+            Update::Tool(tool("t1", ToolStatus::Done)),
+            Update::AgentChunk(message("b", "Fixed.")),
+        ]);
+        assert!(!chat.ends_answer(3), "not while it runs");
+        chat.apply(Update::TurnEnded(TurnEnd::Done));
+        assert_eq!(
+            (0..4).map(|i| chat.ends_answer(i)).collect::<Vec<_>>(),
+            [false, false, false, true]
+        );
+
+        chat.apply(Update::PromptSent("thanks".into()));
+        assert!(chat.ends_answer(3), "a later message keeps it");
     }
 
     #[test]

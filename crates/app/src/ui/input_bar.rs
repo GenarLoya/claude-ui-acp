@@ -24,7 +24,10 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
     button::{Button, ButtonRounded, ButtonVariants as _},
     h_flex,
-    input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState},
+    input::{
+        Enter, Escape, IndentInline, InlineToken, InputEvent, InputToken, MoveDown, MoveUp,
+        Textarea, TextareaState,
+    },
     menu::{DropdownMenu as _, PopupMenuItem},
     progress::ProgressCircle,
     spinner::Spinner,
@@ -38,6 +41,7 @@ use crate::{
         git::{self, Branches},
     },
     session::{Phase, Session, SessionEvent},
+    ui::image_viewer::open_image,
 };
 
 const MAX_MATCHES: usize = 8;
@@ -47,15 +51,15 @@ const CARD_RADIUS: f32 = 12.;
 
 pub struct InputBar {
     session: Entity<Session>,
-    text: Entity<TextareaState>,
+    pub(super) text: Entity<TextareaState>,
     /// The project's files, as of the last time a mention was started.
     files: Vec<String>,
     load_files: Option<Task<()>>,
     list: Option<List>,
     /// The commands that `list` was made from.
     commands: Vec<SlashCommand>,
-    /// The images that go with the message.
-    images: Vec<(Image, Arc<gpui::Image>)>,
+    /// The images that go with the message, by their number in the text.
+    images: Vec<(usize, Image, Arc<gpui::Image>)>,
     /// Why something was not attached.
     problem: Option<SharedString>,
     /// Where the mention or command starts whose list the user closed with Escape.
@@ -97,6 +101,47 @@ impl List {
             Items::Commands(commands) => commands.get(self.selected).map(command::text),
         }
     }
+}
+
+/// `text` as a Markdown quote, and an empty line to write below it.
+fn quote(text: &str) -> String {
+    let lines: Vec<_> = (text.trim().lines())
+        .map(|line| match line.is_empty() {
+            true => ">".to_owned(),
+            false => format!("> {line}"),
+        })
+        .collect();
+    format!("{}\n\n", lines.join("\n"))
+}
+
+/// The chip of an attached image in the text.
+fn image_token(number: usize) -> InlineToken {
+    InlineToken::new(format!("image:{number}"), format!("[Image #{number}]"))
+        .with_label(format!("Image #{number}"))
+}
+
+/// The chip of a mentioned file, `path` with `/`, named as the file.
+fn file_token(path: &str) -> InlineToken {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    InlineToken::new(
+        format!("file:{path}"),
+        mention::text(path).trim_end().to_owned(),
+    )
+    .with_label(name.to_owned())
+}
+
+/// A copied picture as Claude reads it. Windows copies most of them as BMP,
+/// which Claude does not read, so those go as PNG.
+fn clipboard_image(image: &gpui::Image) -> Result<Image, ImageError> {
+    if image.format != gpui::ImageFormat::Bmp {
+        return Image::new(image.bytes.clone());
+    }
+    let bmp = image::load_from_memory_with_format(&image.bytes, image::ImageFormat::Bmp)
+        .map_err(|_| ImageError::Format)?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    bmp.write_to(&mut png, image::ImageFormat::Png)
+        .map_err(|_| ImageError::Format)?;
+    Image::new(png.into_inner())
 }
 
 /// An image as the window draws it.
@@ -213,6 +258,21 @@ impl InputBar {
         self.text.update(cx, |text, cx| text.focus(window, cx));
     }
 
+    /// Quotes `text` at the cursor, to answer below it.
+    pub fn reply_to(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let quote = quote(text);
+        self.text.update(cx, |input, cx| {
+            let value = input.value();
+            let before = value[..input.cursor()].chars().next_back();
+            let quote = match before {
+                Some(before) if before != '\n' => format!("\n\n{quote}"),
+                _ => quote,
+            };
+            input.insert(quote, window, cx);
+            input.focus(window, cx);
+        });
+    }
+
     /// A message to a broken session would be lost.
     fn is_usable(&self, cx: &Context<Self>) -> bool {
         matches!(self.session.read(cx).phase(), Phase::Opening | Phase::Open)
@@ -223,7 +283,7 @@ impl InputBar {
             return;
         }
         let text = self.text.read(cx).value().trim().to_owned();
-        let images = self.images.drain(..).map(|(image, _)| image).collect();
+        let images = self.images.drain(..).map(|(_, image, _)| image).collect();
         let message = Message {
             id: None,
             text,
@@ -286,7 +346,12 @@ impl InputBar {
     }
 
     /// Attaches an image, or says why it cannot.
-    fn add_image(&mut self, image: Result<Image, ImageError>, cx: &mut Context<Self>) {
+    fn add_image(
+        &mut self,
+        image: Result<Image, ImageError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let session = self.session.read(cx);
         let accepts = session.features().images || *session.phase() == Phase::Opening;
         match image {
@@ -295,8 +360,13 @@ impl InputBar {
             }
             Ok(image) => {
                 let picture = picture(&image);
-                self.images.push((image, picture));
+                let number = self.images.last().map_or(1, |(last, ..)| last + 1);
+                self.images.push((number, image, picture));
                 self.problem = None;
+                // A paste comes while the text input is busy.
+                cx.defer_in(window, move |this, window, cx| {
+                    this.put_token(image_token(number), window, cx);
+                });
             }
             Err(error) => self.problem = Some(error.to_string().into()),
         }
@@ -318,7 +388,7 @@ impl InputBar {
                 let mut problem = None;
                 for attachment in attachments {
                     match attachment {
-                        Attachment::Image(image) => this.add_image(Ok(image), cx),
+                        Attachment::Image(image) => this.add_image(Ok(image), window, cx),
                         Attachment::Mention(path) => this.mention(&path, window, cx),
                         Attachment::Refused(reason) => problem = Some(reason.into()),
                     }
@@ -339,23 +409,51 @@ impl InputBar {
         } else {
             path
         };
-        let value = self.text.read(cx).value();
-        let before = value[..self.text.read(cx).cursor()].chars().next_back();
-        let space = before.is_some_and(|before| !before.is_whitespace());
-        let text = format!("{}{}", if space { " " } else { "" }, mention::text(&path));
-        self.text
-            .update(cx, |input, cx| input.insert(text, window, cx));
+        self.put_token(file_token(&path), window, cx);
+    }
+
+    /// Puts `token` at the cursor, apart from the words around it.
+    fn put_token(&self, token: InlineToken, window: &mut Window, cx: &mut Context<Self>) {
+        self.text.update(cx, |input, cx| {
+            let value = input.value();
+            let before = value[..input.cursor()].chars().next_back();
+            if before.is_some_and(|before| !before.is_whitespace()) {
+                input.insert(" ", window, cx);
+            }
+            let text = token.text().clone();
+            if input.replace_with_token(token, window, cx).is_err() {
+                input.insert(text, window, cx);
+            }
+            input.insert(" ", window, cx);
+        });
+    }
+
+    /// Takes the image out of the message, and its mark out of the text.
+    fn remove_image(&mut self, number: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.images.retain(|(it, ..)| *it != number);
+        let id = image_token(number).id().clone();
+        self.text.update(cx, |input, cx| {
+            let found = input.tokens().iter().find(|span| *span.token().id() == id);
+            if let Some(range) = found.map(|span| span.range()) {
+                input.set_selections(vec![(range, false)], cx);
+                input.replace("", window, cx);
+            }
+        });
+        cx.notify();
     }
 
     /// Takes what the text input cannot. Returns whether there was any.
     fn paste(&mut self, item: &ClipboardItem, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // A Windows screenshot comes as a picture and also as its saved file.
+        let picture = (item.entries.iter()).any(|entry| matches!(entry, ClipboardEntry::Image(_)));
         let mut taken = false;
         for entry in &item.entries {
             match entry {
                 ClipboardEntry::Image(image) => {
-                    self.add_image(Image::new(image.bytes.clone()), cx);
+                    self.add_image(clipboard_image(image), window, cx);
                     taken = true;
                 }
+                ClipboardEntry::ExternalPaths(_) if picture => {}
                 ClipboardEntry::ExternalPaths(paths) => {
                     self.add_files(paths.paths().to_vec(), window, cx);
                     taken = true;
@@ -443,6 +541,10 @@ impl InputBar {
         let Some(new) = list.text() else {
             return false;
         };
+        let file = match &list.items {
+            Items::Files(files) => files.get(list.selected).cloned(),
+            Items::Commands(_) => None,
+        };
         // The cursor can have moved since the list opened.
         let state = self.text.read(cx);
         let (value, cursor) = (state.value(), state.cursor());
@@ -455,8 +557,11 @@ impl InputBar {
         };
         self.text.update(cx, |text, cx| {
             text.set_selections(vec![(range, false)], cx);
-            text.replace(new, window, cx);
+            text.replace(if file.is_some() { "" } else { &new }, window, cx);
         });
+        if let Some(file) = file {
+            self.put_token(file_token(&file), window, cx);
+        }
         true
     }
 
@@ -528,40 +633,66 @@ impl InputBar {
         h_flex()
             .flex_wrap()
             .gap_2()
-            .children(self.images.iter().enumerate().map(|(index, (_, picture))| {
-                div()
-                    .debug_selector(move || format!("image-{index}"))
-                    .relative()
-                    .size(px(64.))
-                    .rounded(cx.theme().radius)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        img(picture.clone())
-                            .size_full()
-                            .object_fit(ObjectFit::Contain),
-                    )
-                    .child(
+            .children(
+                self.images
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (number, _, picture))| {
+                        let number = *number;
+                        let image = picture.clone();
                         div()
-                            .absolute()
-                            .top_0()
-                            .right_0()
+                            .id(("image", index))
+                            .debug_selector(move || format!("image-{index}"))
+                            .cursor_pointer()
+                            .on_click(move |_, window, cx| {
+                                open_image(image.clone(), format!("Image #{number}"), window, cx)
+                            })
+                            .relative()
+                            .size(px(64.))
                             .rounded(cx.theme().radius)
-                            .bg(cx.theme().background)
-                            .debug_selector(move || format!("remove-image-{index}"))
+                            .border_1()
+                            .border_color(cx.theme().border)
                             .child(
-                                Button::new(("remove-image", index))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Close)
-                                    .tooltip("Remove")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.images.remove(index);
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-            }))
+                                img(picture.clone())
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .px_1()
+                                    .rounded(cx.theme().radius)
+                                    .bg(cx.theme().background.opacity(0.8))
+                                    .text_xs()
+                                    .child(format!("#{number}")),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .rounded(cx.theme().radius)
+                                    .bg(cx.theme().background)
+                                    .debug_selector(move || format!("remove-image-{index}"))
+                                    // Not to open the image too.
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(
+                                        Button::new(("remove-image", index))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Close)
+                                            .tooltip("Remove")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.remove_image(number, window, cx);
+                                            })),
+                                    ),
+                            )
+                    }),
+            )
     }
 
     /// The messages that wait for the turn to end, and those being steered into it.
@@ -804,9 +935,10 @@ impl InputBar {
         self.images = message
             .images
             .into_iter()
-            .map(|image| {
+            .enumerate()
+            .map(|(index, image)| {
                 let shown = picture(&image);
-                (image, shown)
+                (index + 1, image, shown)
             })
             .collect();
         cx.notify();
@@ -914,6 +1046,7 @@ impl Render for InputBar {
         let hint = command::hint(session.slash_commands(), &self.text.read(cx).value())
             .map(|hint| hint.to_owned());
         let this = cx.weak_entity();
+        let clicked = cx.weak_entity();
         let send_tooltip = if running {
             "Queue for after this turn"
         } else {
@@ -926,129 +1059,151 @@ impl Render for InputBar {
             .iter()
             .partition(|option| option.kind == OptionKind::Mode);
         let round = |button: Button| button.small().rounded(ButtonRounded::Size(px(999.)));
-        let card =
-            v_flex()
-                .relative()
-                .p_2()
-                .gap_1()
-                .border_1()
-                .border_color(theme.border)
-                .rounded(px(CARD_RADIUS))
-                .bg(theme.background)
-                // While the list of files is open, it gets these keys before the text.
-                .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
-                    if this.select(false, cx) {
-                        cx.stop_propagation();
-                    }
-                }))
-                .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
-                    if this.select(true, cx) {
-                        cx.stop_propagation();
-                    }
-                }))
-                .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
-                    if !enter.shift && !enter.secondary && this.accept(window, cx) {
-                        cx.stop_propagation();
-                    }
-                }))
-                .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                    if this.accept(window, cx) {
-                        cx.stop_propagation();
-                    }
-                }))
-                .capture_action(cx.listener(|this, _: &Escape, _, cx| {
-                    if this.dismiss(cx) {
-                        cx.stop_propagation();
-                    }
-                }))
-                .when(!self.images.is_empty(), |bar| {
-                    bar.child(self.render_images(cx))
-                })
-                .children(self.problem.clone().map(|problem| {
-                    div()
-                        .debug_selector(|| "attach-problem".into())
-                        .px_2()
-                        .text_sm()
-                        .text_color(theme.danger)
-                        .child(problem)
-                }))
-                .child(Textarea::new(&self.text).appearance(false).on_paste(
-                    move |item, window, cx| {
+        let card = v_flex()
+            .relative()
+            .p_2()
+            .gap_1()
+            .border_1()
+            .border_color(theme.border)
+            .rounded(px(CARD_RADIUS))
+            .bg(theme.background)
+            // While the list of files is open, it gets these keys before the text.
+            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                if this.select(false, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                if this.select(true, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
+                if !enter.shift && !enter.secondary && this.accept(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                if this.accept(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                if this.dismiss(cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .when(!self.images.is_empty(), |bar| {
+                bar.child(self.render_images(cx))
+            })
+            .children(self.problem.clone().map(|problem| {
+                div()
+                    .debug_selector(|| "attach-problem".into())
+                    .px_2()
+                    .text_sm()
+                    .text_color(theme.danger)
+                    .child(problem)
+            }))
+            .child(
+                Textarea::new(&self.text)
+                    .appearance(false)
+                    .on_paste(move |item, window, cx| {
                         this.update(cx, |this, cx| this.paste(item, window, cx))
                             .unwrap_or(false)
-                    },
-                ))
-                .children(hint.map(|hint| {
-                    div()
-                        .debug_selector(|| "command-hint".into())
-                        .px_2()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(hint)
-                }))
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(
-                            div().debug_selector(|| "attach".into()).child(
-                                Button::new("attach")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Plus)
-                                    .tooltip("Attach images or mention files")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.pick_files(window, cx);
-                                    })),
-                            ),
-                        )
-                        .children(
-                            modes
-                                .into_iter()
-                                .map(|option| self.render_option(option, cx)),
-                        )
-                        .child(div().flex_1())
-                        .children(
-                            models
-                                .into_iter()
-                                .map(|option| self.render_option(option, cx)),
-                        )
-                        .children(self.render_context(cx))
-                        .when(running, |bar| {
-                            bar.child(Spinner::new().small().color(theme.muted_foreground))
-                        })
-                        // While a turn runs, the button stops it until there is a message to queue.
-                        .map(|bar| {
-                            if running && empty {
-                                bar.child(
-                                    div().debug_selector(|| "stop".into()).child(
-                                        round(Button::new("stop"))
-                                            .icon(IconName::Square)
-                                            .tooltip("Stop this turn")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.session.read(cx).stop();
-                                            })),
-                                    ),
-                                )
-                            } else {
-                                bar.child(
-                                    div().debug_selector(|| "send".into()).child(
-                                        round(Button::new("send"))
-                                            .primary()
-                                            .icon(IconName::ArrowUp)
-                                            .tooltip(send_tooltip)
-                                            .disabled(empty || !self.is_usable(cx))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.submit(window, cx);
-                                            })),
-                                    ),
-                                )
-                            }
-                        }),
-                )
-                .when_some(
-                    self.list.as_ref().filter(|list| list.len() > 0),
-                    |bar, list| bar.child(self.render_list(list, cx)),
-                );
+                    })
+                    .token(|token, _, _| {
+                        let icon = match token.token().id().starts_with("image:") {
+                            true => gpui_kit_assets::IconName::Image,
+                            false => gpui_kit_assets::IconName::File,
+                        };
+                        InputToken::new(token).icon(Icon::new(icon))
+                    })
+                    .on_token_click(move |event, window, cx| {
+                        let id = event.token().id();
+                        let number: Option<usize> =
+                            id.strip_prefix("image:").and_then(|n| n.parse().ok());
+                        let (Some(number), Some(bar)) = (number, clicked.upgrade()) else {
+                            return;
+                        };
+                        let image = (bar.read(cx).images.iter())
+                            .find(|(it, ..)| *it == number)
+                            .map(|(.., picture)| picture.clone());
+                        if let Some(image) = image {
+                            open_image(image, format!("Image #{number}"), window, cx);
+                        }
+                    }),
+            )
+            .children(hint.map(|hint| {
+                div()
+                    .debug_selector(|| "command-hint".into())
+                    .px_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(hint)
+            }))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        div().debug_selector(|| "attach".into()).child(
+                            Button::new("attach")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .tooltip("Attach images or mention files")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pick_files(window, cx);
+                                })),
+                        ),
+                    )
+                    .children(
+                        modes
+                            .into_iter()
+                            .map(|option| self.render_option(option, cx)),
+                    )
+                    .child(div().flex_1())
+                    .children(
+                        models
+                            .into_iter()
+                            .map(|option| self.render_option(option, cx)),
+                    )
+                    .children(self.render_context(cx))
+                    .when(running, |bar| {
+                        bar.child(Spinner::new().small().color(theme.muted_foreground))
+                    })
+                    // While a turn runs, the button stops it until there is a message to queue.
+                    .map(|bar| {
+                        if running && empty {
+                            bar.child(
+                                div().debug_selector(|| "stop".into()).child(
+                                    round(Button::new("stop"))
+                                        .icon(IconName::Square)
+                                        .tooltip("Stop this turn")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.session.read(cx).stop();
+                                        })),
+                                ),
+                            )
+                        } else {
+                            bar.child(
+                                div().debug_selector(|| "send".into()).child(
+                                    round(Button::new("send"))
+                                        .primary()
+                                        .icon(IconName::ArrowUp)
+                                        .tooltip(send_tooltip)
+                                        .disabled(empty || !self.is_usable(cx))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit(window, cx);
+                                        })),
+                                ),
+                            )
+                        }
+                    }),
+            )
+            .when_some(
+                self.list.as_ref().filter(|list| list.len() > 0),
+                |bar, list| bar.child(self.render_list(list, cx)),
+            );
 
         v_flex()
             .debug_selector(|| "input-bar".into())
@@ -1211,6 +1366,13 @@ mod tests {
         harness.keys("down", cx);
         harness.keys("tab", cx);
         assert_eq!(harness.text(cx), "see @beta.rs @\"be ta.md\" ");
+        // Each mention is one chip, named as its file.
+        let labels: Vec<_> = cx.read(|cx| {
+            (harness.bar.read(cx).text.read(cx).tokens().iter())
+                .map(|span| span.token().label().clone())
+                .collect()
+        });
+        assert_eq!(labels, ["beta.rs", "be ta.md"]);
 
         cx.simulate_input("@al");
         settle(cx);
@@ -1490,12 +1652,51 @@ mod tests {
 
         click(cx, "send");
         let image = Image::new(GIF.to_vec()).unwrap();
+        // The second image went with its chip.
         let message = Message {
+            text: "[Image #1]".into(),
             images: vec![image],
             ..Message::default()
         };
         assert_eq!(harness.command(), Some(Command::Prompt(message)));
         assert!(cx.debug_bounds("image-0").is_none());
+        assert!(cx.debug_bounds("attach-problem").is_none());
+    }
+
+    #[gpui::test]
+    fn pastes_a_windows_picture_once_and_as_png(cx: &mut TestAppContext) {
+        let (harness, cx) = open(cx);
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(2, 2)
+            .write_to(&mut bmp, image::ImageFormat::Bmp)
+            .unwrap();
+        let file = harness.folder.path().join("Screenshot.png");
+        std::fs::write(&file, GIF).unwrap();
+        // As Windows copies a screenshot: the picture, and its file.
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![
+                ClipboardEntry::Image(gpui::Image::from_bytes(
+                    gpui::ImageFormat::Bmp,
+                    bmp.into_inner(),
+                )),
+                ClipboardEntry::ExternalPaths(gpui::ExternalPaths(vec![file].into())),
+            ],
+        });
+        harness.keys(
+            if cfg!(target_os = "macos") {
+                "cmd-v"
+            } else {
+                "ctrl-v"
+            },
+            cx,
+        );
+        settle(cx);
+        let images: Vec<_> = cx.read(|cx| {
+            (harness.bar.read(cx).images.iter())
+                .map(|(_, image, _)| image.format)
+                .collect()
+        });
+        assert_eq!(images, [ImageFormat::Png]);
         assert!(cx.debug_bounds("attach-problem").is_none());
     }
 
@@ -1520,7 +1721,7 @@ mod tests {
         });
         settle(cx);
         assert!(cx.debug_bounds("image-0").is_some());
-        let expected = format!("see @\"be ta.md\" @{} ", other.display());
+        let expected = format!("see @\"be ta.md\" @{} [Image #1] ", other.display());
         assert_eq!(harness.text(cx), expected);
 
         // An agent that takes no images gets none.

@@ -4,4 +4,5 @@ pub mod files;
 pub mod git;
 pub mod notifier;
 pub mod profile;
+pub mod terminal;
 pub mod watch;

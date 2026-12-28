@@ -3,7 +3,10 @@
 use std::{
     io,
     path::{Path, PathBuf},
+    time::Duration,
 };
+
+use domain::state::AutoSave;
 
 use futures::StreamExt as _;
 use gpui::{
@@ -23,6 +26,9 @@ use crate::adapters::{
     files::{Content, read_file},
     watch::watch,
 };
+
+/// How long [`AutoSave::AfterDelay`] waits after the last change.
+const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
 
 pub enum FileEvent {
     /// The file was read, and can take the focus.
@@ -48,20 +54,30 @@ struct Text {
     /// What another program has written over unsaved changes. The inner `None`
     /// is a deleted file.
     conflict: Option<Option<String>>,
-    _subscription: Subscription,
+    /// The editor's changes, and its losing the focus.
+    _subscriptions: [Subscription; 2],
 }
 
 pub struct FileTab {
     path: PathBuf,
     buffer: Buffer,
     error: Option<SharedString>,
+    auto_save: AutoSave,
+    /// The save that waits for [`AUTO_SAVE_DELAY`] without changes.
+    auto_saving: Option<Task<()>>,
     _watch: Task<()>,
+    _window_activation: Subscription,
 }
 
 impl EventEmitter<FileEvent> for FileTab {}
 
 impl FileTab {
-    pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        path: PathBuf,
+        auto_save: AutoSave,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let watched = path.clone();
         let watch = cx.spawn_in(window, async move |this, cx| {
             let read = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
@@ -89,11 +105,49 @@ impl FileTab {
                 }
             }
         });
+        let window_activation = cx.observe_window_activation(window, |this, window, cx| {
+            let saves = matches!(
+                this.auto_save,
+                AutoSave::OnFocusChange | AutoSave::OnWindowChange
+            );
+            if saves && !window.is_window_active() {
+                this.auto_save_now(window, cx);
+            }
+        });
         Self {
             path,
             buffer: Buffer::Reading,
             error: None,
+            auto_save,
+            auto_saving: None,
             _watch: watch,
+            _window_activation: window_activation,
+        }
+    }
+
+    pub fn set_auto_save(&mut self, auto_save: AutoSave) {
+        self.auto_save = auto_save;
+        self.auto_saving = None;
+    }
+
+    /// Waits for more changes before saving, with [`AutoSave::AfterDelay`].
+    fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.auto_save != AutoSave::AfterDelay || !self.is_unsaved() {
+            self.auto_saving = None;
+            return;
+        }
+        self.auto_saving = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(AUTO_SAVE_DELAY).await;
+            let _ = this.update_in(cx, |this, window, cx| this.auto_save_now(window, cx));
+        }));
+    }
+
+    /// Saves unsaved changes, unless a change on disk waits for the user's
+    /// choice.
+    fn auto_save_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.auto_saving = None;
+        if matches!(&self.buffer, Buffer::Text(text) if text.unsaved && text.conflict.is_none()) {
+            self.save(window, cx);
         }
     }
 
@@ -180,9 +234,16 @@ impl FileTab {
                 .line_number(true)
                 .default_value(text.clone())
         });
-        let subscription = cx.subscribe(&editor, |this, _, event, cx| {
+        let changes = cx.subscribe_in(&editor, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::Change) {
                 this.update_unsaved(cx);
+                this.changed(window, cx);
+            }
+        });
+        let focus = gpui::Focusable::focus_handle(editor.read(cx), cx);
+        let focus_out = cx.on_focus_out(&focus, window, |this, _, window, cx| {
+            if this.auto_save == AutoSave::OnFocusChange {
+                this.auto_save_now(window, cx);
             }
         });
         Text {
@@ -190,7 +251,7 @@ impl FileTab {
             saved: Some(text),
             unsaved: false,
             conflict: None,
-            _subscription: subscription,
+            _subscriptions: [changes, focus_out],
         }
     }
 

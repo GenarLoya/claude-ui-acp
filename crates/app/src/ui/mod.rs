@@ -1,14 +1,18 @@
 mod agents_panel;
+mod avatar;
 mod bot_form;
 pub mod chat;
+pub mod command_palette;
 mod dialogs;
 mod diff_tab;
 mod file_tab;
 mod file_tree;
 mod git_panel;
+pub mod image_viewer;
 mod input_bar;
 mod question;
 mod quick_open;
 mod rename_form;
 mod settings_view;
+pub mod terminal_tab;
 pub mod workspace;

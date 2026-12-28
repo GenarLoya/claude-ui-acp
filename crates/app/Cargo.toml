@@ -5,6 +5,10 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+# The emulation and the PTY of the integrated terminal.
+alacritty_terminal = "0.26"
+# Already built for gpui; turns copied BMP pictures into PNG.
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 agent-client-protocol = { version = "5.9", features = ["process", "unstable_session_fork"] }
 chrono = "0.4"
 dirs = "6"
@@ -27,6 +31,7 @@ gpui-component = { version = "1.0", features = [
     "tree-sitter-tsx",
     "tree-sitter-yaml",
 ] }
+gpui-base = "1.0"
 gpui-kit-assets = "1.0"
 ignore = "0.4"
 gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
@@ -44,5 +49,4 @@ notify-rust = "4"
 
 [dev-dependencies]
 gpui = { version = "0.3", features = ["test-support"] }
-gpui-base = "1.0"
 tempfile = "3"

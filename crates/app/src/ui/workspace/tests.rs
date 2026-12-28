@@ -8,7 +8,7 @@ use std::{
 
 use domain::{
     chat::{PermissionOption, SessionState, ToolUpdate, TurnEnd, Update},
-    state::{LeftTab, RightTab, SettingsPage, Tab},
+    state::{AutoSave, LeftTab, RightTab, SettingsPage, Tab},
     usage::UsageLevel,
 };
 use futures::{
@@ -1266,6 +1266,105 @@ fn the_tree_follows_the_disk_and_reveals_files(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_command_palette_runs_an_action_where_the_focus_was(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    app.add_project("app");
+    app.keys(secondary!("shift-p"));
+    assert!(app.shows("command-palette"));
+    app.keys("escape");
+    assert!(!app.shows("command-palette"));
+    app.keys(secondary!("shift-p"));
+    app.keys(secondary!("shift-p"));
+    assert!(!app.shows("command-palette"), "the shortcut closes it too");
+    app.keys(secondary!("shift-p"));
+    app.update(|this, window, cx| window.focus(&this.focus, cx));
+    assert!(
+        !app.shows("command-palette"),
+        "and so does losing the focus"
+    );
+
+    // The best match comes first, with its shortcut, and Enter runs it.
+    app.keys(secondary!("shift-p"));
+    app.cx.simulate_input("left panel");
+    app.settle();
+    assert!(app.shows("command-workspace: toggle left panel"));
+    assert!(app.shows(&format!("shortcut-{}", secondary!("b"))));
+    let row = |app: &mut Fixture, name: &str| {
+        let bounds = app
+            .cx
+            .debug_bounds(leak(&format!("command-workspace: {name}")));
+        bounds.map(|bounds| bounds.top())
+    };
+    let left = row(&mut app, "toggle left panel").unwrap();
+    let right = row(&mut app, "toggle right panel");
+    assert!(right.is_none_or(|right| left < right), "it is first");
+    app.keys("enter");
+    assert!(!app.shows("command-palette"));
+    assert!(!app.state().layout.left_visible);
+
+    // Run lately, it comes first with nothing typed.
+    let recent = app.update(|this, _, _| this.recent_actions.clone());
+    assert_eq!(recent, ["workspace::ToggleLeftPanel"]);
+
+    // One picker at a time.
+    app.keys(secondary!("shift-p"));
+    app.keys(secondary!("p"));
+    assert!(app.shows("quick-open") && !app.shows("command-palette"));
+    app.keys(secondary!("shift-p"));
+    assert!(app.shows("command-palette") && !app.shows("quick-open"));
+}
+
+#[gpui::test]
+fn ctrl_tab_switches_to_the_tab_used_before(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    let project = app.add_project("app");
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        let path = project.join(name);
+        fs::write(&path, "").unwrap();
+        let project = project.clone();
+        app.update(|this, window, cx| this.open_file(project, path, window, cx));
+    }
+    app.settle();
+    let active = |app: &mut Fixture| {
+        let layout = app.state().layout;
+        let tab = layout
+            .active_tab
+            .and_then(|index| layout.tabs.get(index).cloned());
+        match tab {
+            Some(Tab::File { path, .. }) => path.file_name().unwrap().to_string_lossy().into(),
+            _ => String::new(),
+        }
+    };
+    let release = |app: &mut Fixture| {
+        app.cx.simulate_modifiers_change(Modifiers::none());
+        app.settle();
+    };
+
+    // Held, each Tab goes one further back; letting go switches.
+    app.keys("ctrl-tab");
+    assert!(app.shows("tab-switcher") && app.shows("switch-tab-a.rs"));
+    app.keys("ctrl-tab");
+    release(&mut app);
+    assert!(!app.shows("tab-switcher"));
+    assert_eq!(active(&mut app), "a.rs");
+
+    // Once and let go: back and forth between the last two.
+    app.keys("ctrl-tab");
+    release(&mut app);
+    assert_eq!(active(&mut app), "c.rs");
+    app.keys("ctrl-shift-tab");
+    release(&mut app);
+    assert_eq!(active(&mut app), "b.rs", "back goes to the oldest");
+
+    // Escape keeps the tab.
+    app.keys("ctrl-tab");
+    app.keys("ctrl-escape");
+    release(&mut app);
+    assert!(!app.shows("tab-switcher"));
+    assert_eq!(active(&mut app), "b.rs");
+}
+
+#[gpui::test]
 fn files_are_edited_saved_and_kept_from_conflicts(cx: &mut TestAppContext) {
     let mut app = Fixture::new(cx);
     let project = app.add_project("app");
@@ -1926,11 +2025,16 @@ fn the_other_folders_of_a_project_go_to_its_new_sessions(cx: &mut TestAppContext
     let folders = app.update(|this, _, cx| this.chats[0].session.read(cx).folders().to_vec());
     assert_eq!(folders, expected, "for the files after @");
 
-    // Files shows it below the project's own files.
+    // Files shows it below the project's own files; both fold.
     fs::write(docs.join("guide.md"), "").unwrap();
+    fs::write(project.join("main.rs"), "").unwrap();
     app.click("right-Files");
     app.click("tree-docs");
     app.wait_for("guide.md", |app| app.shows("tree-guide.md"));
+    app.wait_for("main.rs", |app| app.shows("tree-main.rs"));
+    app.click("tree-app");
+    assert!(!app.shows("tree-main.rs") && app.shows("tree-guide.md"));
+    assert!(!app.shows("bot-folder"), "only for bots");
 
     app.update(|this, _, cx| this.remove_folder(&owner, &docs, cx));
     assert!(app.saved().projects[0].folders.is_empty());
@@ -1976,6 +2080,9 @@ fn manages_the_home_chat_of_a_bot(cx: &mut TestAppContext) {
     app.click("bot-Notes");
     let start = app.claude.opened.borrow()[1].start.clone();
     assert!(matches!(start, Start::New { .. }), "{start:?}");
+
+    app.click("right-Files");
+    assert!(app.shows("bot-folder"), "its own folder is marked");
 }
 
 #[gpui::test]
@@ -2405,4 +2512,164 @@ fn the_settings_take_the_place_of_the_tabs(cx: &mut TestAppContext) {
     app.keys("enter");
     assert!(app.shows("tab-1") && app.shows("add-project"));
     assert_eq!(app.width("right-panel"), right);
+}
+
+#[gpui::test]
+fn opens_a_terminal_in_the_project_and_types_into_it(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    let project = app.add_project("app");
+    app.click("new-session-app");
+    app.keys("ctrl-`");
+    let (folder, id) = match app.state().layout.tabs.last().cloned() {
+        Some(Tab::Terminal { folder, id }) => (folder, id),
+        tab => panic!("{tab:?}"),
+    };
+    assert_eq!(folder, project);
+    let terminal = app.update(|this, _, _| this.terminals[&id].0.clone());
+    let screen = |app: &mut Fixture| terminal.read_with(app.cx, |terminal, _| terminal.screen());
+
+    // Tab goes to the shell, which completes the command; the focus stays.
+    app.cx.simulate_input("ech");
+    app.keys("tab");
+    app.cx.simulate_input(" hi");
+    app.keys("enter");
+    app.wait_up_to(Duration::from_secs(30), "the output", |app| {
+        screen(app).iter().any(|line| line == "hi")
+    });
+    let focused = app.update(|this, window, cx| {
+        let (terminal, _) = &this.terminals[&id];
+        gpui::Focusable::focus_handle(terminal.read(cx), cx).is_focused(window)
+    });
+    assert!(focused);
+
+    // A double click selects a word, and Ctrl+C copies it instead of
+    // interrupting the shell.
+    let line = screen(&mut app)
+        .iter()
+        .position(|line| line == "hi")
+        .unwrap();
+    let position = terminal.read_with(app.cx, |terminal, _| terminal.position(line, 0));
+    for click_count in [1, 2] {
+        app.cx.simulate_event(gpui::MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count,
+            first_mouse: false,
+        });
+        app.cx.simulate_event(gpui::MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count,
+        });
+    }
+    app.settle();
+    app.keys("ctrl-c");
+    let copied = app.cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("hi"));
+
+    // Ctrl+W deletes a word in the shell; the tab closes with its button, and
+    // dropping the terminal ends the shell.
+    app.keys("ctrl-w");
+    assert_eq!(app.state().layout.tabs.len(), 2);
+    let weak = terminal.downgrade();
+    drop(terminal);
+    app.click("close-tab-1");
+    assert!(
+        app.state()
+            .layout
+            .tabs
+            .iter()
+            .all(|tab| !matches!(tab, Tab::Terminal { .. }))
+    );
+    assert!(weak.upgrade().is_none());
+
+    // When the shell ends, the tab stays and says so.
+    app.keys("ctrl-`");
+    app.cx.simulate_input("exit");
+    app.keys("enter");
+    app.wait_up_to(Duration::from_secs(30), "the end of the shell", |app| {
+        app.shows("terminal-ended")
+    });
+
+    // A terminal does not come back after a restart.
+    app.keys("ctrl-`");
+    let mut saved = app.saved().layout;
+    saved.drop_lost_tabs(|_| true);
+    assert!(
+        saved
+            .tabs
+            .iter()
+            .all(|tab| !matches!(tab, Tab::Terminal { .. }))
+    );
+}
+
+#[gpui::test]
+fn the_terminal_settings_save_the_shell(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    app.click("settings");
+    app.click("settings-Terminal");
+    assert!(app.shows("terminal-shell") && app.shows("terminal-font-size"));
+    app.fill("Shell", "pwsh -NoLogo");
+    let shell = app.saved().settings.terminal.shell;
+    assert_eq!(shell.as_deref(), Some("pwsh -NoLogo"));
+}
+
+#[gpui::test]
+fn no_terminal_opens_without_a_project(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    app.keys("ctrl-`");
+    assert!(app.state().layout.tabs.is_empty());
+}
+
+#[gpui::test]
+fn files_save_on_their_own_in_the_chosen_auto_save_mode(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    let project = app.add_project("app");
+    let path = project.join("a.rs");
+    fs::write(&path, "a\n").unwrap();
+    let choose = |app: &mut Fixture, mode: &str| {
+        app.click("settings");
+        app.click("settings-Editor");
+        app.click(&format!("auto-save-{mode}"));
+        let (project, path) = (project.clone(), path.clone());
+        app.update(|this, window, cx| this.open_file(project, path, window, cx));
+        app.wait_for("the editor", |app| app.shows("editor"));
+        app.update(|this, window, cx| this.focus_active_tab(window, cx));
+        app.cx.simulate_input("x");
+        app.settle();
+        assert!(app.shows("unsaved-0"), "{mode}");
+    };
+    let saved = || fs::read_to_string(&path).unwrap();
+
+    // Off: nothing saves on its own.
+    choose(&mut app, "Off");
+    app.cx.executor().advance_clock(Duration::from_secs(5));
+    app.settle();
+    assert_eq!(saved(), "a\n");
+    assert_eq!(app.saved().settings.auto_save, AutoSave::Off);
+
+    choose(&mut app, "After delay");
+    assert_eq!(app.saved().settings.auto_save, AutoSave::AfterDelay);
+    app.wait_for("the save after a delay", |app| !app.shows("unsaved-0"));
+    assert_eq!(saved(), "xxa\n");
+
+    choose(&mut app, "On focus change");
+    app.cx.executor().advance_clock(Duration::from_secs(5));
+    app.settle();
+    assert!(app.shows("unsaved-0"));
+    app.update(|this, window, cx| window.focus(&this.focus.clone(), cx));
+    app.wait_for("the save on blur", |app| !app.shows("unsaved-0"));
+    assert_eq!(saved(), "xxxa\n");
+
+    choose(&mut app, "On window change");
+    app.update(|this, window, cx| window.focus(&this.focus.clone(), cx));
+    app.settle();
+    assert!(app.shows("unsaved-0"));
+    app.cx.deactivate_window();
+    app.wait_for("the save on leaving the window", |app| {
+        !app.shows("unsaved-0")
+    });
+    assert_eq!(saved(), "xxxxa\n");
 }

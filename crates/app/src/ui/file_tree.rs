@@ -1,5 +1,5 @@
 //! The Files tab of the right panel: a folder as a tree, and below it the
-//! other folders of its project or bot.
+//! other folders of its project or bot. Each of them folds.
 
 use std::{
     collections::HashMap,
@@ -7,7 +7,7 @@ use std::{
 };
 
 use gpui::{
-    AppContext as _, Context, EventEmitter, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
     Styled as _, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px,
     uniform_list,
@@ -20,7 +20,12 @@ use gpui_component::{
     v_flex,
 };
 
-use crate::adapters::files::{Entry, list_folder};
+use domain::state::Bot;
+
+use crate::{
+    adapters::files::{Entry, list_folder},
+    ui::avatar::bot_avatar,
+};
 
 const ROW_HEIGHT: f32 = 24.;
 const INDENT: f32 = 14.;
@@ -35,6 +40,8 @@ pub struct FileTree {
     root: PathBuf,
     /// The other folders, each a folder at the top of the tree.
     others: Vec<PathBuf>,
+    /// The bot whose own folder `root` is.
+    bot: Option<Bot>,
     /// The expanded folders. An empty list can also be one still being read.
     folders: HashMap<PathBuf, Vec<Entry>>,
     show_ignored: bool,
@@ -52,6 +59,7 @@ impl FileTree {
         let mut this = Self {
             root: root.clone(),
             others: Vec::new(),
+            bot: None,
             folders: HashMap::new(),
             show_ignored: false,
             selected: None,
@@ -73,6 +81,13 @@ impl FileTree {
         }
         self.others = others;
         cx.notify();
+    }
+
+    pub fn set_bot(&mut self, bot: Option<Bot>, cx: &mut Context<Self>) {
+        if bot != self.bot {
+            self.bot = bot;
+            cx.notify();
+        }
     }
 
     fn expand(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
@@ -199,8 +214,7 @@ impl FileTree {
     /// The visible entries, with their depth.
     fn rows(&self) -> Vec<(usize, Entry)> {
         let mut rows = Vec::new();
-        self.add_rows(&self.root, 0, &mut rows);
-        for other in &self.others {
+        for other in std::iter::once(&self.root).chain(&self.others) {
             let entry = Entry {
                 path: other.clone(),
                 is_folder: true,
@@ -260,6 +274,9 @@ impl FileTree {
                     .text_color(cx.theme().muted_foreground),
             )
             .child(div().min_w_0().truncate().child(name))
+            .when(depth == 0 && entry.path == self.root, |row| {
+                row.children(self.bot.as_ref().map(|bot| render_bot_badge(bot, cx)))
+            })
             .context_menu(move |menu, _, _| {
                 let path = path.clone();
                 menu.item(
@@ -285,21 +302,14 @@ impl Render for FileTree {
         let button = |id: &'static str, icon, tooltip: &'static str| {
             Button::new(id).ghost().xsmall().icon(icon).tooltip(tooltip)
         };
-        let root = self.root.file_name().unwrap_or(self.root.as_os_str());
         v_flex()
             .debug_selector(|| "file-tree".into())
             .size_full()
             .child(
                 h_flex()
+                    .justify_end()
                     .px_3()
                     .py_1()
-                    .text_sm()
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .child(root.to_string_lossy().into_owned()),
-                    )
                     .child(
                         div().debug_selector(|| "reveal-active".into()).child(
                             button("reveal-active", IconName::Frame, "Reveal in tree").on_click(
@@ -337,4 +347,21 @@ impl Render for FileTree {
                     .min_h_0(),
             )
     }
+}
+
+/// Marks the own folder of a bot.
+fn render_bot_badge(bot: &Bot, cx: &App) -> impl IntoElement {
+    h_flex()
+        .debug_selector(|| "bot-folder".into())
+        .flex_none()
+        .gap_1()
+        .pl_0p5()
+        .pr_1p5()
+        .rounded_full()
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(bot_avatar(bot, px(14.), cx))
+        .child("bot folder")
 }

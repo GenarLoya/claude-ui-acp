@@ -7,6 +7,7 @@ mod rails;
 mod sessions;
 mod sidebar;
 mod status_bar;
+mod tab_switcher;
 mod tabs;
 
 use std::{
@@ -36,10 +37,12 @@ use gpui_component::{
 use super::{
     agents_panel::AgentsPanel,
     chat::ChatView,
+    command_palette::CommandPalette,
     diff_tab::DiffTab,
     file_tab::FileTab,
     quick_open::QuickOpen,
     settings_view::{SettingsChanged, SettingsView},
+    terminal_tab::TerminalTab,
 };
 use crate::{
     adapters::{
@@ -60,7 +63,11 @@ actions!(
         CloseTab,
         Save,
         OpenQuickly,
-        RevealInTree
+        RevealInTree,
+        ToggleCommandPalette,
+        SwitchTab,
+        SwitchTabBack,
+        NewTerminal
     ]
 );
 
@@ -91,7 +98,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("s"), Save, Some(KEY_CONTEXT)),
         KeyBinding::new(secondary!("p"), OpenQuickly, Some(KEY_CONTEXT)),
         KeyBinding::new(secondary!("shift-e"), RevealInTree, Some(KEY_CONTEXT)),
+        KeyBinding::new(
+            secondary!("shift-p"),
+            ToggleCommandPalette,
+            Some(KEY_CONTEXT),
+        ),
+        // Ctrl also on macOS, as in other editors.
+        KeyBinding::new("ctrl-tab", SwitchTab, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-shift-tab", SwitchTabBack, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-`", NewTerminal, Some(KEY_CONTEXT)),
     ]);
+    crate::ui::terminal_tab::bind_keys(cx);
 }
 
 /// The tabs that go with a sidebar.
@@ -142,6 +159,10 @@ pub struct Workspace {
     files: HashMap<PathBuf, OpenFile>,
     /// By project, path and whether it shows the staged changes.
     diffs: HashMap<(PathBuf, PathBuf, bool), Entity<DiffTab>>,
+    /// By the id in their tab.
+    terminals: HashMap<u64, (Entity<TerminalTab>, Subscription)>,
+    /// How many terminals were opened in this run.
+    terminals_started: u64,
     /// Claude Code's own history of each project and bot folder.
     past: HashMap<PathBuf, Vec<PastSession>>,
     /// What the agent supports, as far as it has told.
@@ -165,6 +186,12 @@ pub struct Workspace {
     agents: Entity<AgentsPanel>,
     watch: Option<ProjectWatch>,
     quick_open: Option<(Entity<QuickOpen>, Subscription)>,
+    command_palette: Option<(Entity<CommandPalette>, Subscription)>,
+    /// The actions run from the command palette, the most recent first.
+    recent_actions: Vec<&'static str>,
+    /// The tabs activated in this run, the most recent first.
+    recent_tabs: Vec<state::Tab>,
+    tab_switcher: Option<tab_switcher::TabSwitcher>,
     /// Wakes up each minute.
     clock: Task<()>,
     /// Problems to show as toasts on the next render.
@@ -206,6 +233,11 @@ impl Workspace {
                 };
                 let before = accounts(&this.state.settings);
                 this.state.set_settings(settings.clone());
+                for file in this.files.values() {
+                    let auto_save = settings.auto_save;
+                    file.view
+                        .update(cx, |file, _| file.set_auto_save(auto_save));
+                }
                 // Projects and bots of a changed account list its history.
                 if accounts(&this.state.settings) != before {
                     this.prepare_accounts(cx);
@@ -236,6 +268,8 @@ impl Workspace {
             started: 0,
             files: HashMap::new(),
             diffs: HashMap::new(),
+            terminals: HashMap::new(),
+            terminals_started: 0,
             past: HashMap::new(),
             features: Features::default(),
             busy: HashSet::new(),
@@ -250,6 +284,10 @@ impl Workspace {
             agents,
             watch: None,
             quick_open: None,
+            command_palette: None,
+            recent_actions: Vec::new(),
+            recent_tabs: Vec::new(),
+            tab_switcher: None,
             clock: Task::ready(()),
             notices: notice.into_iter().collect(),
             panels: cx.new(|_| ResizableState::default()),
@@ -470,6 +508,16 @@ impl Render for Workspace {
                 this.toggle_quick_open(window, cx);
             }))
             .on_action(cx.listener(|this, _: &RevealInTree, _, cx| this.reveal_active_file(cx)))
+            .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
+                this.toggle_command_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchTab, _, cx| this.switch_tab(false, cx)))
+            .on_action(cx.listener(|this, _: &SwitchTabBack, _, cx| this.switch_tab(true, cx)))
+            .on_action(cx.listener(|this, _: &NewTerminal, window, cx| {
+                this.new_terminal(window, cx);
+            }))
+            .on_modifiers_changed(cx.listener(Self::tab_switcher_modifiers))
+            .capture_key_down(cx.listener(|this, event, _, cx| this.tab_switcher_key(event, cx)))
             .relative()
             .size_full()
             .bg(cx.theme().background)
@@ -484,6 +532,27 @@ impl Render for Workspace {
             )
             .child(self.render_status_bar(cx))
             .children(self.quick_open.as_ref().map(|(view, _)| {
+                deferred(
+                    h_flex()
+                        .absolute()
+                        .top(px(60.))
+                        .w_full()
+                        .justify_center()
+                        .child(view.clone()),
+                )
+            }))
+            .children(crate::ui::image_viewer::render_shown_image(cx))
+            .children(self.render_tab_switcher(cx).map(|switcher| {
+                deferred(
+                    h_flex()
+                        .absolute()
+                        .top(px(60.))
+                        .w_full()
+                        .justify_center()
+                        .child(switcher),
+                )
+            }))
+            .children(self.command_palette.as_ref().map(|(view, _)| {
                 deferred(
                     h_flex()
                         .absolute()

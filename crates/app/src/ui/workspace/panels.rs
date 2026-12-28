@@ -42,9 +42,13 @@ impl Workspace {
     pub(super) fn active_folder(&self) -> Option<PathBuf> {
         match self.active_tab() {
             Some(state::Tab::Chat { owner, .. }) => self.folder(owner),
-            Some(state::Tab::File { project, .. } | state::Tab::Diff { project, .. }) => {
-                Some(project.clone())
-            }
+            Some(
+                state::Tab::File { project, .. }
+                | state::Tab::Diff { project, .. }
+                | state::Tab::Terminal {
+                    folder: project, ..
+                },
+            ) => Some(project.clone()),
             None => match self.state.layout.section {
                 Section::Projects => self.state.layout.project.clone(),
                 Section::Bots => self.folder(&Owner::Bot(self.state.layout.bot.clone()?)),
@@ -78,10 +82,11 @@ impl Workspace {
             return;
         }
         let git = cx.new(|cx| GitPanel::new(folder.clone(), window, cx));
-        let others = self.other_folders(&folder);
+        let (others, bot) = (self.other_folders(&folder), self.bot_of(&folder));
         let files = cx.new(|cx| {
             let mut files = FileTree::new(folder.clone(), cx);
             files.set_others(others, cx);
+            files.set_bot(bot, cx);
             files
         });
         let (git_folder, tree_folder) = (folder.clone(), folder.clone());
@@ -138,16 +143,24 @@ impl Workspace {
         others
     }
 
-    /// Shows the other folders of `owner` in its Files tab.
+    /// The bot whose own folder `folder` is.
+    fn bot_of(&self, folder: &Path) -> Option<state::Bot> {
+        (self.state.bots.iter())
+            .find(|bot| bot.folder == folder)
+            .cloned()
+    }
+
+    /// Shows the other folders of `owner`, and its bot, in its Files tab.
     pub(super) fn update_other_folders(&self, owner: &Owner, cx: &mut Context<Self>) {
         let Some(folder) = self.folder(owner) else {
             return;
         };
         if let Some(panels) = self.project_panels.get(&folder) {
-            let others = self.other_folders(&folder);
-            panels
-                .files
-                .update(cx, |files, cx| files.set_others(others, cx));
+            let (others, bot) = (self.other_folders(&folder), self.bot_of(&folder));
+            panels.files.update(cx, |files, cx| {
+                files.set_others(others, cx);
+                files.set_bot(bot, cx);
+            });
         }
     }
 

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use domain::state::{Appearance, Settings, SettingsPage, ThemeChoice};
+use domain::state::{Appearance, AutoSave, Settings, SettingsPage, ThemeChoice};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
@@ -48,6 +48,9 @@ pub struct SettingsView {
     font_size: Entity<Choices>,
     mono_font: Entity<Choices>,
     mono_font_size: Entity<Choices>,
+    /// The shell and font size of new terminals.
+    shell: Entity<InputState>,
+    terminal_font_size: Entity<Choices>,
     /// The themes that show in light and in dark.
     light_theme: Entity<Choices>,
     dark_theme: Entity<Choices>,
@@ -158,6 +161,38 @@ impl SettingsView {
             follow(&font_size, size_choice, cx),
             follow(&mono_font_size, mono_size_choice, cx),
         ];
+        let shell = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(settings.terminal.shell.clone().unwrap_or_default())
+                .placeholder(if cfg!(windows) {
+                    "PowerShell"
+                } else {
+                    "Your login shell"
+                })
+        });
+        let terminal_font_size = choices(
+            sizes(10..=24),
+            &settings.terminal.font_size.to_string(),
+            window,
+            cx,
+        );
+        let mut _subscriptions = _subscriptions;
+        _subscriptions.push(cx.subscribe(&shell, |this, shell, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                let shell = shell.read(cx).value().trim().to_owned();
+                this.settings.terminal.shell = Some(shell).filter(|shell| !shell.is_empty());
+                this.changed(cx);
+            }
+        }));
+        _subscriptions.push(cx.subscribe(
+            &terminal_font_size,
+            |this, _, SelectEvent::Confirm(value), cx| {
+                if let Some(size) = value.as_ref().and_then(|value| value.parse().ok()) {
+                    this.settings.terminal.font_size = size;
+                    this.changed(cx);
+                }
+            },
+        ));
         let account_name = cx.new(|cx| InputState::new(window, cx).placeholder("Work"));
         let account_folder = cx.new(|cx| {
             InputState::new(window, cx)
@@ -177,6 +212,8 @@ impl SettingsView {
             font_size,
             mono_font,
             mono_font_size,
+            shell,
+            terminal_font_size,
             light_theme,
             dark_theme,
             _subscriptions,
@@ -452,6 +489,96 @@ impl SettingsView {
             )
             .into_any_element()
     }
+
+    fn render_editor(&self, cx: &Context<Self>) -> AnyElement {
+        let current = self.settings.auto_save;
+        let modes = [
+            (AutoSave::Off, "Off", "Files save only with Ctrl+S."),
+            (
+                AutoSave::AfterDelay,
+                "After delay",
+                "A file saves a second after the last change.",
+            ),
+            (
+                AutoSave::OnFocusChange,
+                "On focus change",
+                "A file saves when its editor loses the focus.",
+            ),
+            (
+                AutoSave::OnWindowChange,
+                "On window change",
+                "Files save when the window loses the focus.",
+            ),
+        ];
+        let note = modes
+            .iter()
+            .find(|(mode, ..)| *mode == current)
+            .map_or("", |(.., note)| note);
+        let buttons = modes.map(|(mode, label, _)| {
+            let id = format!("auto-save-{label}");
+            let selector = id.clone();
+            div().debug_selector(move || selector).child(
+                Button::new(SharedString::from(id))
+                    .label(label)
+                    .small()
+                    .map(|button| match mode == current {
+                        true => button.selected(true),
+                        false => button.ghost(),
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.auto_save = mode;
+                        this.changed(cx);
+                        cx.notify();
+                    })),
+            )
+        });
+        v_flex()
+            .gap_2()
+            .child(div().text_sm().child("Auto save"))
+            .child(h_flex().gap_1().children(buttons))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(note),
+            )
+            .into_any_element()
+    }
+
+    fn render_terminal(&self, cx: &Context<Self>) -> AnyElement {
+        let note = |text: &'static str| {
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+        };
+        v_flex()
+            .gap_3()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .debug_selector(|| "terminal-shell".into())
+                            .child(field("Shell", Input::new(&self.shell), cx)),
+                    )
+                    .child(note(
+                        "The program and its arguments, like `pwsh -NoLogo`. Empty is the \
+                         platform's shell.",
+                    )),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "terminal-font-size".into())
+                    .child(field(
+                        "Font size",
+                        Select::new(&self.terminal_font_size).id("terminal-font-size"),
+                        cx,
+                    )),
+            )
+            .child(note("Changes apply to the terminals that open after them."))
+            .into_any_element()
+    }
 }
 
 /// A list to pick one of `items` from, with `selected` picked.
@@ -498,6 +625,8 @@ pub fn title(page: SettingsPage) -> &'static str {
         SettingsPage::Accounts => "Accounts",
         SettingsPage::Subagents => "Subagents",
         SettingsPage::Project => "Project",
+        SettingsPage::Terminal => "Terminal",
+        SettingsPage::Editor => "Editor",
     }
 }
 
@@ -522,6 +651,8 @@ impl Render for SettingsView {
             SettingsPage::Notifications => self.render_notifications(cx),
             SettingsPage::ClaudeCode => self.render_claude_code(cx),
             SettingsPage::Accounts => self.render_accounts(cx),
+            SettingsPage::Terminal => self.render_terminal(cx),
+            SettingsPage::Editor => self.render_editor(cx),
             SettingsPage::Subagents => div()
                 .debug_selector(|| "user-agents".into())
                 .child(self.user_agents.clone())

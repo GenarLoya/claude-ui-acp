@@ -21,15 +21,17 @@ use gpui_component::{
     v_flex,
 };
 
-use super::{OpenChat, OpenFile, Workspace, sidebar::state_icon};
+use super::{OpenChat, OpenFile, ToggleCommandPalette, Workspace, sidebar::state_icon};
 use crate::{
     adapters::acp::Start,
     session::{Phase, Session, SessionEvent},
     ui::{
         chat::{ChatEvent, ChatView},
+        command_palette::{CommandPalette, CommandPaletteEvent},
         diff_tab::DiffTab,
         file_tab::{FileEvent, FileTab},
         quick_open::{QuickOpen, QuickOpenEvent},
+        terminal_tab::TerminalTab,
     },
 };
 
@@ -62,6 +64,14 @@ fn file_name(path: &Path) -> String {
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
+}
+
+/// The color of the row of tabs: darker than the title bar, as many themes give
+/// `tab_bar` the body's color, which would hide the active tab's shape.
+fn tab_bar_color(cx: &App) -> gpui::Hsla {
+    let mut color = cx.theme().title_bar;
+    color.l = (color.l - 0.035).max(0.);
+    color
 }
 
 impl Workspace {
@@ -118,6 +128,25 @@ impl Workspace {
             .claude
             .open(&self.launch(&owner), folder, start, cx);
         self.add_session(owner, session, window, cx);
+    }
+
+    /// Opens a shell in a tab, in the folder of the project or bot that the
+    /// active tab or the sidebar shows.
+    pub(super) fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = self.active_folder().filter(|folder| folder.is_dir()) else {
+            return self.notice(
+                "Open a project or bot to start a terminal in its folder",
+                cx,
+            );
+        };
+        self.terminals_started += 1;
+        let id = self.terminals_started;
+        let settings = &self.state.settings.terminal;
+        let (shell, font_size) = (settings.shell.clone(), settings.font_size);
+        let terminal = cx.new(|cx| TerminalTab::new(shell.as_deref(), &folder, font_size, cx));
+        let subscription = cx.subscribe(&terminal, |_, _, _, cx| cx.notify());
+        self.terminals.insert(id, (terminal, subscription));
+        self.open_tab(state::Tab::Terminal { folder, id }, window, cx);
     }
 
     /// Shows a new session in a tab.
@@ -405,7 +434,8 @@ impl Workspace {
                 }
             }
             Some(state::Tab::File { path, .. }) if !self.files.contains_key(&path) => {
-                let view = cx.new(|cx| FileTab::new(path.clone(), window, cx));
+                let auto_save = self.state.settings.auto_save;
+                let view = cx.new(|cx| FileTab::new(path.clone(), auto_save, window, cx));
                 let subscription =
                     cx.subscribe_in(&view, window, |this, file, event, window, cx| {
                         let is_active = this.active_file().as_ref() == Some(file);
@@ -432,7 +462,11 @@ impl Workspace {
                     .entry(key)
                     .or_insert_with(|| cx.new(|cx| DiffTab::new(project, path, staged, cx)));
             }
-            Some(state::Tab::File { .. }) | None => {}
+            Some(state::Tab::File { .. } | state::Tab::Terminal { .. }) | None => {}
+        }
+        if let Some(tab) = self.active_tab().cloned() {
+            self.recent_tabs.retain(|it| *it != tab);
+            self.recent_tabs.insert(0, tab);
         }
         self.mark_active_seen(cx);
         self.update_active_project(window, cx);
@@ -463,6 +497,11 @@ impl Workspace {
                 staged: *staged,
             };
             tabs.contains(&&tab)
+        });
+        // Dropping a terminal ends its shell.
+        self.terminals.retain(|id, _| {
+            tabs.iter()
+                .any(|tab| matches!(tab, state::Tab::Terminal { id: open, .. } if open == id))
         });
         // Dropping a session stops its adapter. One that still works goes on
         // without a tab, and the others can be resumed.
@@ -500,6 +539,12 @@ impl Workspace {
                 .clone()
                 .update(cx, |view, cx| view.focus_input(window, cx));
         }
+        if let Some(state::Tab::Terminal { id, .. }) = self.active_tab()
+            && let Some((terminal, _)) = self.terminals.get(id)
+        {
+            let terminal = terminal.clone();
+            return terminal.update(cx, |terminal, cx| terminal.focus(window, cx));
+        }
         let focused = self
             .active_file()
             .is_some_and(|file| file.update(cx, |file, cx| file.focus(window, cx)));
@@ -520,7 +565,7 @@ impl Workspace {
         };
         let file = match &tab {
             state::Tab::File { path, .. } => self.files.get(path).map(|file| file.view.clone()),
-            state::Tab::Chat { .. } | state::Tab::Diff { .. } => None,
+            state::Tab::Chat { .. } | state::Tab::Diff { .. } | state::Tab::Terminal { .. } => None,
         };
         // A file that another space also has open loses nothing.
         let elsewhere = self
@@ -613,6 +658,8 @@ impl Workspace {
         if self.quick_open.take().is_some() {
             return self.focus_active_tab(window, cx);
         }
+        // One picker at a time.
+        self.command_palette = None;
         let Some(folder) = self.active_folder() else {
             return self.notice("Open a project to find its files", cx);
         };
@@ -631,7 +678,38 @@ impl Workspace {
         cx.notify();
     }
 
-    fn tab_label(&self, tab: &state::Tab, cx: &App) -> SharedString {
+    /// Lists the actions available where the focus is, to run one there.
+    pub(super) fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((view, _)) = self.command_palette.take() {
+            let target = view.read(cx).target().clone();
+            window.focus(&target, cx);
+            cx.notify();
+            return;
+        }
+        self.quick_open = None;
+        let target = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        let actions: Vec<_> = (window.available_actions(cx).into_iter())
+            .filter(|action| !action.partial_eq(&ToggleCommandPalette))
+            .collect();
+        let recent = self.recent_actions.clone();
+        let view = cx.new(|cx| CommandPalette::new(actions, recent, target.clone(), window, cx));
+        let subscription = cx.subscribe_in(&view, window, move |this, _, event, window, cx| {
+            this.command_palette = None;
+            // First back where it was, so the action runs there.
+            window.focus(&target, cx);
+            if let CommandPaletteEvent::Run(action) = event {
+                let name = action.name();
+                this.recent_actions.retain(|it| *it != name);
+                this.recent_actions.insert(0, name);
+                window.dispatch_action(action.boxed_clone(), cx);
+            }
+            cx.notify();
+        });
+        self.command_palette = Some((view, subscription));
+        cx.notify();
+    }
+
+    pub(super) fn tab_label(&self, tab: &state::Tab, cx: &App) -> SharedString {
         match tab {
             state::Tab::Chat { owner, session_id } => {
                 let title = match owner {
@@ -648,10 +726,18 @@ impl Workspace {
                 let kind = if *staged { "staged" } else { "changes" };
                 format!("{} ({kind})", file_name(path)).into()
             }
+            state::Tab::Terminal { id, folder } => match self.terminals.get(id) {
+                Some((terminal, _)) => terminal.read(cx).label(),
+                None => format!("Terminal · {}", file_name(folder)).into(),
+            },
         }
     }
 
-    fn render_tab_sign(&self, tab: &state::Tab, cx: &App) -> Option<(&'static str, AnyElement)> {
+    pub(super) fn render_tab_sign(
+        &self,
+        tab: &state::Tab,
+        cx: &App,
+    ) -> Option<(&'static str, AnyElement)> {
         match tab {
             state::Tab::Chat { session_id, .. } => {
                 // A restored tab has no session until it is opened.
@@ -677,6 +763,10 @@ impl Workspace {
                 unsaved.then(|| ("unsaved", dot.into_any_element()))
             }
             state::Tab::Diff { .. } => None,
+            state::Tab::Terminal { .. } => {
+                let icon = Icon::new(gpui_kit_assets::IconName::SquareTerminal).xsmall();
+                Some(("terminal", icon.into_any_element()))
+            }
         }
     }
 
@@ -737,6 +827,10 @@ impl Workspace {
                 .diffs
                 .get(&(project.clone(), path.clone(), *staged))
                 .map(|diff| diff.clone().into_any_element()),
+            Some(state::Tab::Terminal { id, .. }) => self
+                .terminals
+                .get(id)
+                .map(|(terminal, _)| terminal.clone().into_any_element()),
             None => None,
         };
         view.unwrap_or_else(|| {
@@ -765,7 +859,7 @@ impl Workspace {
         let window_buttons = || {
             TitleBar::new()
                 .pl_0()
-                .bg(cx.theme().tab_bar)
+                .bg(tab_bar_color(cx))
                 .border_color(cx.theme().border)
                 .text_color(cx.theme().muted_foreground)
         };
@@ -782,7 +876,13 @@ impl Workspace {
         }
         center
             .child(
+                // The active tab rises from the bar and flows into the body
+                // below it, as in a browser, so it sits on the bar's bottom
+                // edge although the window's buttons make the bar taller.
                 TabBar::new("center-tabs")
+                    .folder()
+                    .bg(tab_bar_color(cx))
+                    .items_end()
                     .w_full()
                     .last_empty_space(
                         div()
@@ -802,6 +902,18 @@ impl Workspace {
                     .suffix(
                         h_flex()
                             .h_full()
+                            .child(
+                                div().debug_selector(|| "new-terminal".into()).px_1().child(
+                                    Button::new("new-terminal")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(gpui_kit_assets::IconName::SquareTerminal))
+                                        .tooltip("New terminal (Ctrl+`)")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.new_terminal(window, cx);
+                                        })),
+                                ),
+                            )
                             .child(
                                 div().debug_selector(|| "toggle-right".into()).px_1().child(
                                     Button::new("toggle-right")

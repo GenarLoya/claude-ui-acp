@@ -184,7 +184,9 @@ impl Workspace {
                         .state
                         .save_bot(id.as_deref(), draft)
                         .map_err(|e| e.to_string())?;
-                    this.read_past_sessions(vec![Owner::Bot(id)], cx);
+                    let owner = Owner::Bot(id);
+                    this.update_other_folders(&owner, cx);
+                    this.read_past_sessions(vec![owner], cx);
                     this.check_folders();
                     this.save(cx);
                     Ok(())

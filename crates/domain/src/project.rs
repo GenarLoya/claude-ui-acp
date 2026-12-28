@@ -51,7 +51,11 @@ impl AppState {
         let owner = Owner::Project(path.to_owned());
         self.layout.retain_all_tabs(|tab| match tab {
             Tab::Chat { owner: of, .. } => *of != owner,
-            Tab::File { project, .. } | Tab::Diff { project, .. } => project != path,
+            Tab::File { project, .. }
+            | Tab::Diff { project, .. }
+            | Tab::Terminal {
+                folder: project, ..
+            } => project != path,
         });
     }
 }

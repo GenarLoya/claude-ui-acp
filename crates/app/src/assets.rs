@@ -61,6 +61,7 @@ gpui_kit_assets::icon_assets!(
         ArrowUpRight,
         Book,
         CornerDownLeft,
+        Download,
         FolderBookmark,
         GitBranch,
         GitMerge,

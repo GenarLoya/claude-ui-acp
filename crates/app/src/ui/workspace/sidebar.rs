@@ -9,13 +9,12 @@ use chrono::{DateTime, Utc};
 use domain::{
     attention::Unseen,
     chat::SessionState,
-    identicon::Identicon,
     state::{self, Bot, Layout, LeftTab, Owner, Project, Section, SettingsPage},
 };
 use gpui::{
     AnyElement, App, Context, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
     Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, div,
-    prelude::FluentBuilder as _, px, rgb,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
@@ -27,14 +26,16 @@ use gpui_component::{
 };
 
 use super::Workspace;
-use crate::claude::Launch;
 use crate::ui::settings_view::title;
+use crate::{claude::Launch, ui::avatar::bot_avatar};
 
-const PAGES: [SettingsPage; 5] = [
+const PAGES: [SettingsPage; 7] = [
     SettingsPage::Appearance,
     SettingsPage::Notifications,
     SettingsPage::ClaudeCode,
     SettingsPage::Accounts,
+    SettingsPage::Editor,
+    SettingsPage::Terminal,
     SettingsPage::Subagents,
 ];
 
@@ -103,11 +104,6 @@ fn ago(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
         60..1440 => format!("{}h", minutes / 60),
         _ => format!("{}d", minutes / 1440),
     }
-}
-
-fn color(text: &str) -> Option<Hsla> {
-    let digits = text.strip_prefix('#').filter(|digits| digits.len() == 6)?;
-    Some(rgb(u32::from_str_radix(digits, 16).ok()?).into())
 }
 
 impl Workspace {
@@ -682,27 +678,6 @@ impl Workspace {
             })
     }
 
-    fn render_avatar(&self, bot: &Bot, cx: &Context<Self>) -> AnyElement {
-        let avatar = bot.avatar.as_deref().unwrap_or_default().trim();
-        let color = color(avatar);
-        if avatar.is_empty() {
-            return render_identicon(&Identicon::of(&bot.name), cx).into_any_element();
-        }
-        let text: String = match color {
-            None => avatar.chars().take(2).collect(),
-            Some(_) => bot.name.chars().take(1).collect::<String>().to_uppercase(),
-        };
-        h_flex()
-            .flex_none()
-            .size(px(28.))
-            .justify_center()
-            .rounded_full()
-            .bg(color.unwrap_or(cx.theme().muted))
-            .when(color.is_some(), |avatar| avatar.text_color(gpui::white()))
-            .child(text)
-            .into_any_element()
-    }
-
     fn render_bot(&self, bot: &Bot, cx: &Context<Self>) -> impl IntoElement {
         let owner = Owner::Bot(bot.id.clone());
         let chat = self.chats.iter().rev().find(|chat| chat.owner == owner);
@@ -777,7 +752,7 @@ impl Workspace {
                 self.row(active, cx)
                     .id(SharedString::from(format!("bot-{id}")))
                     .debug_selector(move || bot_selector)
-                    .child(self.render_avatar(bot, cx))
+                    .child(bot_avatar(bot, px(28.), cx))
                     .child(
                         v_flex()
                             .flex_1()
@@ -966,24 +941,6 @@ impl Workspace {
     }
 }
 
-/// Draws `picture` as GitHub does: filled cells on a light square.
-fn render_identicon(picture: &Identicon, cx: &App) -> impl IntoElement {
-    let fill = gpui::hsla(picture.hue / 360., 0.55, 0.5, 1.);
-    v_flex()
-        .debug_selector(|| "identicon".into())
-        .flex_none()
-        .size(px(28.))
-        .p(px(4.))
-        .rounded(cx.theme().radius)
-        .bg(gpui::hsla(0., 0., 0.94, 1.))
-        .children(picture.cells.iter().map(|row| {
-            h_flex().children(
-                row.iter()
-                    .map(|filled| div().size(px(4.)).when(*filled, |cell| cell.bg(fill))),
-            )
-        }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1000,14 +957,5 @@ mod tests {
         ] {
             assert_eq!(ago(time(then), now), text);
         }
-    }
-
-    #[test]
-    fn an_avatar_is_a_color_or_text() {
-        assert_eq!(color("#ff0000"), Some(rgb(0xff0000).into()));
-        assert_eq!(
-            [color("🦀"), color("#zz0000"), color("#fff")],
-            [None, None, None]
-        );
     }
 }

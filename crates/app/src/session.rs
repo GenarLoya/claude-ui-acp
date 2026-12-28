@@ -238,6 +238,14 @@ impl Session {
         self.worked.get(&user).copied()
     }
 
+    /// How long the agent itself has worked on the current turn: `None` when
+    /// it does not work, or only waits for the user or its subagents.
+    /// `Some(None)` for a turn that an earlier run of the app started.
+    pub fn working_for(&self) -> Option<Option<Duration>> {
+        let working = self.chat.state() == SessionState::Working && self.chat.is_busy();
+        working.then(|| self.turn_started.map(|(_, started)| started.elapsed()))
+    }
+
     pub fn dismiss_notice(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.notices.len() {
             self.notices.remove(index);
