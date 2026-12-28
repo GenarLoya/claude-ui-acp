@@ -209,18 +209,18 @@ The chat SHALL show the agent's notices about the session apart from the convers
 - **THEN** it disappears, and the conversation does not change
 
 ### Requirement: Claude accounts
-Each project and bot SHALL run Claude Code in a Claude account: its own, else the default account, else the one Claude Code uses on its own. An account SHALL only change the login: its folder SHALL link everything of `~/.claude` (skills, agents, commands, plugins, settings, history…) except the login and the caches of its organization, as Orca's profiles do, and the app SHALL link what `~/.claude` gets later when it starts or the accounts change. An empty folder SHALL give the account one that the app makes; a folder that Orca made SHALL work as it is. The app passes the folder as `CLAUDE_CONFIG_DIR` when it starts the adapter to open, resume, list, rename or delete sessions. The login command that a chat shows SHALL use the same account.
+Every project and bot SHALL run Claude Code in the default Claude account, else the one Claude Code uses on its own; the account SHALL only be chosen globally, not per project or bot. An account SHALL only change the login: its folder SHALL link everything of `~/.claude` (skills, agents, commands, plugins, settings, history…) except the login and the caches of its organization, as Orca's profiles do, and the app SHALL link what `~/.claude` gets later when it starts or the accounts change. An empty folder SHALL give the account one that the app makes; a folder that Orca made SHALL work as it is. The app passes the folder as `CLAUDE_CONFIG_DIR` when it starts the adapter to open, resume, list, rename or delete sessions. The login command that a chat shows SHALL use the same account.
 
-#### Scenario: A project with its own account
-- **WHEN** the default account is Work and the project "home" uses the account Home
-- **THEN** a new chat of "home" runs with Home's folder, a chat of any other project runs with Work's folder, and each account lists the past sessions of its own projects
+#### Scenario: One account for all
+- **WHEN** the default account is Work
+- **THEN** a new chat of any project or bot runs with Work's folder, Work lists the past sessions of every project, and the menus of projects and bots offer no account
 
 #### Scenario: Manage accounts
-- **WHEN** the user adds the accounts Work and Home on the Accounts page of the settings, makes Work the default, and picks Home in a bot's menu
-- **THEN** the bot's new chats run in Home; removing Home takes the bot back to Work, and the folder of Home stays on disk
+- **WHEN** the user adds the accounts Work and Home on the Accounts page of the settings and makes Work the default
+- **THEN** new chats run in Work; removing Work takes them back to the one Claude Code uses on its own, and the folder of Work stays on disk
 
 #### Scenario: Switch an open chat
-- **WHEN** the account of a project or bot changes while one of its chats is open
+- **WHEN** the default account changes while a chat is open
 - **THEN** the chat goes on with the same session in the new account, once its running turn ends
 
 #### Scenario: Only the login changes

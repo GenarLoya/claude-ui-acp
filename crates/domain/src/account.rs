@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     bot::next_id,
-    state::{AppState, Owner, Settings},
+    state::{AppState, Settings},
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -80,57 +80,14 @@ impl Settings {
 }
 
 impl AppState {
-    /// The account that `owner`'s sessions use: its own, else the default.
-    /// `None` is the one Claude Code uses on its own.
-    pub fn account_of(&self, owner: &Owner) -> Option<&Account> {
-        self.chosen_account(owner)
-            .or(self.settings.default_account.as_deref())
-            .and_then(|id| self.settings.account(id))
+    /// The account that every session uses: the default one. `None` is the
+    /// one Claude Code uses on its own.
+    pub fn account(&self) -> Option<&Account> {
+        (self.settings.default_account.as_deref()).and_then(|id| self.settings.account(id))
     }
 
-    /// The account that `owner` chose, `None` for the default.
-    pub fn chosen_account(&self, owner: &Owner) -> Option<&str> {
-        match owner {
-            Owner::Project(path) => self
-                .projects
-                .iter()
-                .find(|project| &project.path == path)
-                .and_then(|project| project.account.as_deref()),
-            Owner::Bot(id) => self.bot(id).and_then(|bot| bot.account.as_deref()),
-        }
-    }
-
-    /// Makes `owner` use `account`, or the default one.
-    pub fn set_account(&mut self, owner: &Owner, account: Option<String>) {
-        let account = account.filter(|id| self.settings.account(id).is_some());
-        match owner {
-            Owner::Project(path) => {
-                if let Some(project) = self.projects.iter_mut().find(|p| &p.path == path) {
-                    project.account = account;
-                }
-            }
-            Owner::Bot(id) => {
-                if let Some(bot) = self.bot_mut(id) {
-                    bot.account = account;
-                }
-            }
-        }
-    }
-
-    /// Takes new settings; who used a removed account goes back to the default.
     pub fn set_settings(&mut self, settings: Settings) {
         self.settings = settings;
-        let settings = &self.settings;
-        let gone = |account: &mut Option<String>| {
-            if account
-                .as_deref()
-                .is_some_and(|id| settings.account(id).is_none())
-            {
-                *account = None;
-            }
-        };
-        self.projects.iter_mut().for_each(|p| gone(&mut p.account));
-        self.bots.iter_mut().for_each(|b| gone(&mut b.account));
     }
 }
 
@@ -141,40 +98,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn owners_use_their_account_else_the_default() {
+    fn every_session_uses_the_default_account() {
         let mut state = AppState::default();
-        state.add_project(Path::new("/work/a"));
-        state.add_project(Path::new("/work/b"));
-        let (a, b) = (
-            Owner::Project("/work/a".into()),
-            Owner::Project("/work/b".into()),
-        );
-        assert_eq!(state.account_of(&a), None, "Claude Code's own");
-
+        assert_eq!(state.account(), None, "Claude Code's own");
         let mut settings = state.settings.clone();
         let work = settings
             .save_account(None, " Work ", "/cfg/work".into())
             .unwrap();
-        let home = settings
-            .save_account(None, "Home", "/cfg/home".into())
-            .unwrap();
-        assert_eq!((work.as_str(), home.as_str()), ("account-1", "account-2"));
         settings.set_default_account(Some(work.clone()));
-        state.set_settings(settings);
-        state.set_account(&b, Some(home.clone()));
-        state.set_account(&a, Some("missing".into()));
-        assert_eq!(state.account_of(&a).unwrap().name, "Work");
-        assert_eq!(state.account_of(&b).unwrap().folder, Path::new("/cfg/home"));
-        assert_eq!(state.chosen_account(&a), None);
-
-        let mut settings = state.settings.clone();
-        settings.remove_account(&home);
         state.set_settings(settings.clone());
-        assert_eq!(state.chosen_account(&b), None, "back to the default");
-        assert_eq!(state.account_of(&b).unwrap().name, "Work");
+        assert_eq!(state.account().unwrap().folder, Path::new("/cfg/work"));
         settings.remove_account(&work);
         state.set_settings(settings);
-        assert_eq!(state.account_of(&b), None);
+        assert_eq!(state.account(), None);
     }
 
     #[test]

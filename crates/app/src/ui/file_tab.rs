@@ -388,6 +388,10 @@ fn language(path: &Path) -> String {
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase();
+    // `.env`, `.env.local` and `prod.env` are lines of shell variables.
+    if name == ".env" || name.starts_with(".env.") || name.ends_with(".env") {
+        return "bash".into();
+    }
     match path.extension() {
         // The editor takes common extensions as names.
         Some(extension) => match extension.to_string_lossy().to_lowercase().as_str() {
@@ -451,5 +455,18 @@ impl Render for FileTab {
                     .child(error)
             }))
             .child(div().flex_1().min_h_0().child(content))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_files_highlight_as_shell() {
+        for name in [".env", ".env.local", ".ENV.production", "prod.env"] {
+            assert_eq!(language(Path::new(name)), "bash", "{name}");
+        }
+        assert_eq!(language(Path::new("environment.rs")), "rs");
     }
 }

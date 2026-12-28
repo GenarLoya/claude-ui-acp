@@ -34,6 +34,8 @@ pub enum TreeEvent {
     OpenFile(PathBuf),
     /// Show the active file tab in the tree.
     RevealActive,
+    /// Open a terminal in a folder.
+    OpenTerminal(PathBuf),
 }
 
 pub struct FileTree {
@@ -251,6 +253,7 @@ impl FileTree {
         let name = entry.name();
         let selector = format!("tree-{name}");
         let (clicked, path) = (entry.clone(), entry.path.clone());
+        let (tree, is_folder) = (cx.weak_entity(), entry.is_folder);
         h_flex()
             .id(("tree", index))
             .debug_selector(move || selector)
@@ -278,10 +281,20 @@ impl FileTree {
                 row.children(self.bot.as_ref().map(|bot| render_bot_badge(bot, cx)))
             })
             .context_menu(move |menu, _, _| {
-                let path = path.clone();
-                menu.item(
+                let (reveal, folder) = (path.clone(), path.clone());
+                let tree = tree.clone();
+                menu.when(is_folder, |menu| {
+                    menu.item(
+                        PopupMenuItem::new("Open in terminal").on_click(move |_, _, cx| {
+                            let folder = folder.clone();
+                            let _ =
+                                tree.update(cx, |_, cx| cx.emit(TreeEvent::OpenTerminal(folder)));
+                        }),
+                    )
+                })
+                .item(
                     PopupMenuItem::new("Show in file manager")
-                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                        .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
                 )
             })
     }

@@ -49,9 +49,6 @@ pub struct Project {
     /// Sessions that the sidebar shows only on request.
     #[serde(default)]
     pub archived: Vec<String>,
-    /// The Claude account its sessions use, by id; `None` is the default one.
-    #[serde(default)]
-    pub account: Option<String>,
     /// Other folders that its sessions reach; see [`AppState::folders`].
     #[serde(default)]
     pub folders: Vec<PathBuf>,
@@ -76,9 +73,6 @@ pub struct Bot {
     /// Its other chats, newest first.
     #[serde(default)]
     pub older_sessions: Vec<String>,
-    /// The Claude account its sessions use, by id; `None` is the default one.
-    #[serde(default)]
-    pub account: Option<String>,
     /// Other folders that its sessions reach; see [`AppState::folders`].
     #[serde(default)]
     pub folders: Vec<PathBuf>,
@@ -781,7 +775,6 @@ mod tests {
                 path: "/work/demo".into(),
                 muted: true,
                 archived: vec!["s9".into()],
-                account: None,
                 folders: vec!["/work/docs".into()],
             }],
             bots: vec![Bot {
@@ -794,7 +787,6 @@ mod tests {
                 muted: false,
                 primary_session: Some("session-2".into()),
                 older_sessions: vec!["session-1".into()],
-                account: None,
                 folders: Vec::new(),
             }],
             settings: Settings {

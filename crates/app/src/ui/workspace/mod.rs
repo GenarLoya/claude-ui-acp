@@ -2,6 +2,7 @@
 
 mod attention;
 mod dialogs;
+mod motion;
 mod panels;
 mod rails;
 mod sessions;
@@ -192,6 +193,11 @@ pub struct Workspace {
     /// The tabs activated in this run, the most recent first.
     recent_tabs: Vec<state::Tab>,
     tab_switcher: Option<tab_switcher::TabSwitcher>,
+    /// The side panels' way between shown and hidden.
+    left_slide: motion::Slide,
+    right_slide: motion::Slide,
+    /// How open the right panel is in this frame, from 0 to 1.
+    right_open: f32,
     /// Wakes up each minute.
     clock: Task<()>,
     /// Problems to show as toasts on the next render.
@@ -261,6 +267,7 @@ impl Workspace {
                 }
             }),
         ];
+        let (left_shown, right_shown) = (state.layout.left_visible, state.layout.right_visible);
         let mut this = Self {
             state,
             services,
@@ -288,6 +295,9 @@ impl Workspace {
             recent_actions: Vec::new(),
             recent_tabs: Vec::new(),
             tab_switcher: None,
+            left_slide: motion::Slide::new(left_shown),
+            right_slide: motion::Slide::new(right_shown),
+            right_open: 1.,
             clock: Task::ready(()),
             notices: notice.into_iter().collect(),
             panels: cx.new(|_| ResizableState::default()),
@@ -369,10 +379,7 @@ impl Workspace {
     fn launch(&self, owner: &Owner) -> Launch {
         Launch {
             adapter: self.state.settings.adapter_path.clone(),
-            account: self
-                .state
-                .account_of(owner)
-                .map(|account| account.folder.clone()),
+            account: self.state.account().map(|account| account.folder.clone()),
             folders: self.state.folders(owner).to_vec(),
         }
     }
@@ -391,7 +398,6 @@ impl Workspace {
                 path: path.clone(),
                 muted: false,
                 archived: Vec::new(),
-                account: None,
                 folders: Vec::new(),
             }
             .name()
@@ -466,12 +472,30 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.show_notices(window, cx);
+        let (left_open, left_moves) = self.left_slide.open(self.state.layout.left_visible);
+        let right_shown = self.state.layout.right_visible && self.has_right_side();
+        let (right_open, right_moves) = self.right_slide.open(right_shown);
+        self.right_open = right_open;
+        if left_moves || right_moves {
+            window.request_animation_frame();
+        }
+        // While it moves, the sidebar keeps its width and shows less of it.
+        let left_slot = left_moves.then(|| {
+            let width = self.state.layout.left_width;
+            div()
+                .h_full()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .w(px(width * left_open))
+                .opacity(left_open)
+                .child(div().h_full().w(px(width)).child(self.render_sidebar(cx)))
+        });
         let layout = &self.state.layout;
         let panels = h_resizable("workspace-panels")
             .with_state(&self.panels)
             .child(
                 resizable_panel()
-                    .visible(layout.left_visible)
+                    .visible(layout.left_visible && !left_moves)
                     .size(px(layout.left_width))
                     .size_range(px(200.)..px(600.))
                     .fixed()
@@ -528,6 +552,7 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .child(self.render_left_rail(cx))
+                    .children(left_slot)
                     .child(div().flex_1().min_w_0().h_full().child(panels)),
             )
             .child(self.render_status_bar(cx))

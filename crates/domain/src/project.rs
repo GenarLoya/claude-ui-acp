@@ -34,7 +34,6 @@ impl AppState {
             self.projects.push(Project {
                 path: path.to_owned(),
                 muted: false,
-                account: None,
                 archived: Vec::new(),
                 folders: Vec::new(),
             });

@@ -9,9 +9,10 @@ use domain::{
     state::{self, Layout, LeftTab, Owner, Section},
 };
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    WindowControlArea, div, prelude::FluentBuilder as _, px,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea, div, ease_out_quint,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, TitleBar, WindowExt as _,
@@ -55,6 +56,9 @@ impl Render for DraggedTab {
             .child(self.label.clone())
     }
 }
+
+/// How long the content of a tab takes to come in.
+const TAB_MOTION: std::time::Duration = std::time::Duration::from_millis(180);
 
 /// Longer chat titles are cut short in their tab.
 const MAX_LABEL: usize = 28;
@@ -139,11 +143,23 @@ impl Workspace {
                 cx,
             );
         };
+        self.open_terminal(folder.clone(), &folder, window, cx);
+    }
+
+    /// Opens a shell in `cwd`, in a tab that goes with the project or bot of
+    /// `folder`.
+    pub(super) fn open_terminal(
+        &mut self,
+        folder: PathBuf,
+        cwd: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.terminals_started += 1;
         let id = self.terminals_started;
         let settings = &self.state.settings.terminal;
         let (shell, font_size) = (settings.shell.clone(), settings.font_size);
-        let terminal = cx.new(|cx| TerminalTab::new(shell.as_deref(), &folder, font_size, cx));
+        let terminal = cx.new(|cx| TerminalTab::new(shell.as_deref(), cwd, font_size, cx));
         let subscription = cx.subscribe(&terminal, |_, _, _, cx| cx.notify());
         self.terminals.insert(id, (terminal, subscription));
         self.open_tab(state::Tab::Terminal { folder, id }, window, cx);
@@ -833,6 +849,23 @@ impl Workspace {
                 .map(|(terminal, _)| terminal.clone().into_any_element()),
             None => None,
         };
+        // The content of another tab fades and rises into place; tests measure
+        // it in place at once.
+        let view = view.map(|view| {
+            if cfg!(test) {
+                return view;
+            }
+            let key = format!("{:?}", self.active_tab());
+            div()
+                .size_full()
+                .child(view)
+                .with_animation(
+                    SharedString::from(key),
+                    Animation::new(TAB_MOTION).with_easing(ease_out_quint()),
+                    |content, delta| content.opacity(0.4 + 0.6 * delta).mt(px(6. * (1. - delta))),
+                )
+                .into_any_element()
+        });
         view.unwrap_or_else(|| {
             let state = &self.state;
             let text = match state.layout.section {
@@ -940,15 +973,18 @@ impl Workspace {
                     .min_h_0()
                     .child(self.render_tab_content(cx))
                     // Git and files float at the right edge, and the tab keeps
-                    // to the space left of them, so a chat centers in it.
-                    .when(layout.right_visible && self.has_right_side(), |content| {
-                        content.pr(px(layout.right_width)).child(
+                    // to the space left of them, so a chat centers in it. They
+                    // slide in and out from that edge.
+                    .when(self.right_open > 0. && self.has_right_side(), |content| {
+                        let width = layout.right_width;
+                        content.pr(px(width * self.right_open)).child(
                             div()
                                 .absolute()
                                 .top_0()
-                                .right_0()
                                 .bottom_0()
-                                .w(px(layout.right_width))
+                                .right(px(-width * (1. - self.right_open)))
+                                .w(px(width))
+                                .opacity(self.right_open)
                                 .occlude()
                                 .child(self.render_right_panel(cx)),
                         )

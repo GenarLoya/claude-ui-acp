@@ -114,6 +114,9 @@ impl Workspace {
                         this.open_file(tree_folder.clone(), path.clone(), window, cx);
                     }
                     TreeEvent::RevealActive => this.reveal_active_file(cx),
+                    TreeEvent::OpenTerminal(folder) => {
+                        this.open_terminal(tree_folder.clone(), folder, window, cx);
+                    }
                 },
             ),
         ];

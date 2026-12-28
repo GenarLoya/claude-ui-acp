@@ -531,7 +531,7 @@ fn tabs_activate_reorder_close_and_survive_a_restart(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn each_project_and_bot_runs_claude_in_its_account(cx: &mut TestAppContext) {
+fn every_project_runs_claude_in_the_default_account(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let mut app = Fixture::with(
         folder,
@@ -545,25 +545,20 @@ fn each_project_and_bot_runs_claude_in_its_account(cx: &mut TestAppContext) {
             let work = settings
                 .save_account(None, "Work", root.join("cfg/work"))
                 .unwrap();
-            let home = settings
+            settings
                 .save_account(None, "Home", root.join("cfg/home"))
                 .unwrap();
             settings.set_default_account(Some(work));
-            state.set_account(&Owner::Project(root.join("home")), Some(home));
         },
         cx,
     );
     let cfg = app.folder.path().join("cfg");
     let account = |launch: &Launch| launch.account.clone();
-    // Each account lists its own history.
-    let mut listed: Vec<_> = (app.claude.listed.borrow().iter())
+    // The default account lists the history of every project.
+    let listed: Vec<_> = (app.claude.listed.borrow().iter())
         .map(|(launch, folders)| (account(launch), folders.len()))
         .collect();
-    listed.sort();
-    assert_eq!(
-        listed,
-        [(Some(cfg.join("home")), 1), (Some(cfg.join("work")), 1)]
-    );
+    assert_eq!(listed, [(Some(cfg.join("work")), 2)]);
 
     app.click("new-session-work");
     app.click("new-session-home");
@@ -573,7 +568,7 @@ fn each_project_and_bot_runs_claude_in_its_account(cx: &mut TestAppContext) {
         Some(cfg.join("work")),
         "the default"
     );
-    assert_eq!(account(&opened[1].launch), Some(cfg.join("home")));
+    assert_eq!(account(&opened[1].launch), Some(cfg.join("work")));
 }
 
 #[gpui::test]
@@ -998,9 +993,8 @@ fn the_status_bar_switches_the_default_account_and_shows_each_limits(cx: &mut Te
             }
             let settings = &mut state.settings;
             let work = (settings.save_account(None, "Work", root.join("cfg/work"))).unwrap();
-            let home = (settings.save_account(None, "Home", root.join("cfg/home"))).unwrap();
+            (settings.save_account(None, "Home", root.join("cfg/home"))).unwrap();
             settings.set_default_account(Some(work));
-            state.set_account(&Owner::Project(root.join("home")), Some(home));
         },
         cx,
     );
@@ -1012,28 +1006,31 @@ fn the_status_bar_switches_the_default_account_and_shows_each_limits(cx: &mut Te
         level: UsageLevel::Normal,
     };
     app.click("new-session-work");
-    app.click("new-session-home");
-    for index in 0..2 {
-        let session_id = format!("s{index}");
-        app.send(index, Event::Opened { session_id });
-    }
-    // The limits of another account are not the default's.
-    app.send(1, Event::Usage(vec![window(50.)]));
-    assert!(app.shows("no-limits"));
+    app.start(0, "s0", "hi");
+    app.chat(0, Update::TurnEnded(TurnEnd::Done));
     app.send(0, Event::Usage(vec![window(34.)]));
     assert!(app.shows("usage-five_hour"));
 
     app.click("accounts");
-    assert!(app.shows("usage-account-1-five_hour") && app.shows("usage-account-2-five_hour"));
+    assert!(app.shows("usage-account-1-five_hour") && !app.shows("usage-account-2-five_hour"));
     assert!(app.shows("no-usage-own"));
+    // The chat moves to the new default, whose limits it does not know yet.
     app.click("account-choice-account-2");
     assert_eq!(
         app.saved().settings.default_account.as_deref(),
         Some("account-2")
     );
-    assert!(app.shows("usage-five_hour") && !app.shows("account-choice-own"));
+    assert_eq!(app.opened(), 2);
+    assert!(app.shows("no-limits"));
+    app.send(
+        1,
+        Event::Opened {
+            session_id: "s0".into(),
+        },
+    );
+    app.send(1, Event::Usage(vec![window(50.)]));
+    assert!(app.shows("usage-five_hour"));
     app.click("refresh-usage");
-    assert_eq!(app.command(0), Some(Command::RefreshUsage));
     assert_eq!(app.command(1), Some(Command::RefreshUsage));
 
     app.click("accounts");
@@ -1986,27 +1983,20 @@ fn accounts_are_added_in_the_settings_and_chosen_per_bot(cx: &mut TestAppContext
     assert_eq!(settings.accounts.len(), 2);
     assert_eq!(settings.default_account.as_deref(), Some("account-1"));
 
-    // The bot's menu: after "New chat", "Edit bot…", "Add folder…" and the
-    // default.
+    // Sessions use the default account; removing it takes them back to
+    // Claude Code's own.
     app.click("left-Bots");
-    app.click("bot-menu-Notes");
-    app.pick_item(5);
-    let bot = Owner::Bot("bot-1".into());
-    let saved = app.saved();
-    assert_eq!(saved.chosen_account(&bot), Some("account-2"));
     app.click("bot-menu-Notes");
     app.pick_item(0);
     let opened = app.claude.opened.borrow();
-    assert_eq!(opened[0].launch.account, Some(orca.clone()));
+    assert_eq!(opened[0].launch.account, Some(work.clone()));
     drop(opened);
-
-    // Removing it takes the bot back to the default.
     app.click("settings");
     app.click("settings-Accounts");
-    app.click("remove-account-2");
+    app.click("remove-account-1");
     let saved = app.saved();
-    assert_eq!(saved.chosen_account(&bot), None);
-    assert_eq!(saved.account_of(&bot).unwrap().name, "Work");
+    assert_eq!(saved.settings.default_account, None);
+    assert!(saved.account().is_none());
 }
 
 #[gpui::test]
@@ -2087,23 +2077,26 @@ fn manages_the_home_chat_of_a_bot(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_chat_moves_to_its_new_account_without_starting_again(cx: &mut TestAppContext) {
-    let mut app = Fixture::new(cx);
-    app.add_project("app");
-    let home = app.folder.path().join("cfg/home");
-    app.update(|this, _, _| {
-        let settings = &mut this.state.settings;
-        settings.save_account(None, "Home", home.clone()).unwrap();
-    });
+    let folder = tempfile::tempdir().unwrap();
+    let home = folder.path().join("cfg/home");
+    let mut app = Fixture::with(
+        folder,
+        FakeClaude::default(),
+        |state, root| {
+            fs::create_dir_all(root.join("app")).unwrap();
+            state.add_project(&root.join("app"));
+            (state
+                .settings
+                .save_account(None, "Home", root.join("cfg/home")))
+            .unwrap();
+        },
+        cx,
+    );
     app.click("new-session-app");
     app.start(0, "s1", "hi");
-    let owner = Owner::Project(app.folder.path().join("app"));
-    let choose = |app: &mut Fixture| {
-        app.update(|this, _, cx| {
-            this.choose_account(&owner, Some("account-1".into()), cx);
-        })
-    };
-    // A running turn ends before the chat moves.
-    choose(&mut app);
+    // A running turn ends before the chat moves to the new default.
+    app.click("accounts");
+    app.click("account-choice-account-1");
     assert_eq!(app.opened(), 1);
 
     app.chat(0, Update::TurnEnded(TurnEnd::Done));
@@ -2672,4 +2665,33 @@ fn files_save_on_their_own_in_the_chosen_auto_save_mode(cx: &mut TestAppContext)
         !app.shows("unsaved-0")
     });
     assert_eq!(saved(), "xxxxa\n");
+}
+
+#[gpui::test]
+fn a_folder_in_the_tree_opens_in_a_terminal(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    let path = app.folder.path().join("app");
+    fs::create_dir_all(path.join("src")).unwrap();
+    let project = app.add_project("app");
+    app.click("right-Files");
+    app.wait_for("the tree", |app| app.shows("tree-src"));
+    let center = app.cx.debug_bounds("tree-src").unwrap().center();
+    app.cx
+        .simulate_mouse_down(center, MouseButton::Right, Modifiers::default());
+    app.cx
+        .simulate_mouse_up(center, MouseButton::Right, Modifiers::default());
+    app.settle();
+    // The first item, for a folder.
+    app.keys("down");
+    app.keys("enter");
+    let id = match app.state().layout.tabs.last().cloned() {
+        Some(Tab::Terminal { folder, id }) => {
+            assert_eq!(folder, project, "the tab goes with the project");
+            id
+        }
+        tab => panic!("{tab:?}"),
+    };
+    let terminal = app.update(|this, _, _| this.terminals[&id].0.clone());
+    let label = terminal.read_with(app.cx, |terminal, _| terminal.label());
+    assert!(label.ends_with("src"), "{label}");
 }
