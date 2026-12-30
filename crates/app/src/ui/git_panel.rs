@@ -65,8 +65,6 @@ pub fn change_mark(kind: ChangeKind, cx: &App) -> (&'static str, Hsla, &'static 
 
 pub struct GitPanel {
     folder: PathBuf,
-    /// `folder` without symbolic links, as git writes it.
-    real_folder: PathBuf,
     loaded: Loaded,
     reading: bool,
     /// Something changed while reading.
@@ -96,7 +94,6 @@ impl GitPanel {
                 _ => {}
             });
         let mut this = Self {
-            real_folder: folder.clone(),
             folder,
             loaded: Loaded::Loading,
             reading: false,
@@ -134,16 +131,12 @@ impl GitPanel {
         }
         self.reading = true;
         let folder = self.folder.clone();
-        let status = cx.background_spawn(async move {
-            let real_folder = folder.canonicalize().unwrap_or_else(|_| folder.clone());
-            (git::status(&folder), real_folder)
-        });
+        let status = cx.background_spawn(async move { git::status(&folder) });
         cx.spawn(async move |this, cx| {
-            let (status, real_folder) = status.await;
+            let status = status.await;
             // The panel is gone when its project was removed.
             let _ = this.update(cx, |this, cx| {
                 this.reading = false;
-                this.real_folder = real_folder;
                 this.loaded = match status {
                     Ok(Some(status)) => Loaded::Status(status),
                     Ok(None) => Loaded::NotRepository,
@@ -192,12 +185,11 @@ impl GitPanel {
     /// The changed files below the folder. One that is both staged and changed
     /// again comes last with its newer change.
     pub fn changed_paths(&self) -> impl Iterator<Item = (PathBuf, ChangeKind)> {
-        let root = self.status().map(|status| status.root.as_path());
+        let place = self.status().map(|status| status.folder.as_path());
         let changes = self.changes(true).iter().chain(self.changes(false));
         changes.filter_map(move |change| {
-            let path = root?.join(&change.path);
             // The repository can be larger than the folder.
-            let inside = path.strip_prefix(&self.real_folder).ok()?;
+            let inside = change.path.strip_prefix(place?).ok()?;
             Some((self.folder.join(inside), change.kind))
         })
     }

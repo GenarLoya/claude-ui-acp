@@ -1973,7 +1973,11 @@ mod tests {
         });
         settle(cx);
         assert!(cx.debug_bounds("image-0").is_some());
-        let expected = format!("see @\"be ta.md\" @{} [Image #1] ", other.display());
+        let mut other = other.display().to_string();
+        if cfg!(windows) {
+            other = other.replace('\\', "/");
+        }
+        let expected = format!("see @\"be ta.md\" @{other} [Image #1] ");
         assert_eq!(harness.text(cx), expected);
 
         // An agent that takes no images gets none.

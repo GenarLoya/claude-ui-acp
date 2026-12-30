@@ -1330,7 +1330,11 @@ fn files_and_folders_of_the_tree_drop_on_the_chat(cx: &mut TestAppContext) {
         app.settle();
     }
     let text = app.update(|this, _, cx| this.chats[0].view.read(cx).draft(cx));
-    let expected = format!("@src @notes.md @{} ", project.display());
+    let mut folder = project.display().to_string();
+    if cfg!(windows) {
+        folder = folder.replace('\\', "/");
+    }
+    let expected = format!("@src @notes.md @{folder} ");
     assert_eq!(text, expected);
     // Dragging neither opens the file nor folds the folder.
     assert_eq!(app.state().layout.tabs.len(), 1);

@@ -11,6 +11,8 @@ use std::{
 pub struct Status {
     /// The repository's folder, which the paths of changes start from.
     pub root: PathBuf,
+    /// The folder that was asked about, from `root`. It is empty for `root` itself.
+    pub folder: PathBuf,
     /// The branch, or the short commit id when HEAD is detached.
     pub head: String,
     pub working: Vec<Change>,
@@ -101,8 +103,18 @@ pub fn is_repository(folder: &Path) -> bool {
 
 /// `None` when `folder` is not in a repository.
 pub fn status(folder: &Path) -> Result<Option<Status>, String> {
-    let root = match run(git(folder).args(["rev-parse", "--show-toplevel"]), None) {
-        Ok(root) => PathBuf::from(String::from_utf8_lossy(&root).trim_end_matches(['\r', '\n'])),
+    // Git tells where the folder is: the system can write the same path in
+    // another way, as with symbolic links and on Windows.
+    let places = ["rev-parse", "--show-toplevel", "--show-prefix"];
+    let (root, prefix) = match run(git(folder).args(places), None) {
+        Ok(output) => {
+            let output = String::from_utf8_lossy(&output);
+            let mut lines = output.lines().map(PathBuf::from);
+            (
+                lines.next().unwrap_or_default(),
+                lines.next().unwrap_or_default(),
+            )
+        }
         Err(error) if error.contains("not a git repository") => return Ok(None),
         Err(error) => return Err(error),
     };
@@ -117,6 +129,7 @@ pub fn status(folder: &Path) -> Result<Option<Status>, String> {
         None,
     )?;
     let mut status = parse_status(root, &output);
+    status.folder = prefix;
     let counts = |arguments: &[&str]| {
         run(
             git(&status.root)
@@ -152,6 +165,7 @@ fn parse_status(root: PathBuf, output: &[u8]) -> Status {
     let output = String::from_utf8_lossy(output);
     let mut status = Status {
         root,
+        folder: PathBuf::new(),
         head: String::new(),
         working: Vec::new(),
         staged: Vec::new(),
@@ -487,10 +501,20 @@ mod tests {
             Some(Path::new("old.txt"))
         );
         // From a folder inside the repository, it is the same.
-        assert_eq!(
-            super::status(&repo.path().join("dir")).unwrap().unwrap(),
-            status
-        );
+        let mut inside = super::status(&repo.path().join("dir")).unwrap().unwrap();
+        assert_eq!(std::mem::take(&mut inside.folder), Path::new("dir"));
+        assert_eq!(inside, status);
+    }
+
+    #[test]
+    fn tells_where_the_folder_is_in_its_repository() {
+        let repo = Repo::new();
+        repo.write("sub/dir/a.txt", "1\n");
+        assert_eq!(repo.status().folder, Path::new(""));
+        let inner = status(&repo.path().join("sub/dir")).unwrap().unwrap();
+        assert_eq!(inner.folder, Path::new("sub/dir"));
+        assert_eq!(inner.root, repo.status().root);
+        assert_eq!(inner.working[0].path, Path::new("sub/dir/a.txt"));
     }
 
     #[test]
@@ -508,7 +532,7 @@ mod tests {
         repo.commit_all();
 
         repo.write("first.txt", "2\n");
-        repo.write("*.txt", "a file whose name is a pattern\n");
+        repo.write("[f]irst.txt", "a file whose name is a pattern\n");
         fs::remove_file(repo.path().join("gone.txt")).unwrap();
         let find = |status: &Status, name: &str| {
             status
@@ -518,10 +542,10 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        stage(repo.path(), [&find(&repo.status(), "*.txt")]).unwrap();
+        stage(repo.path(), [&find(&repo.status(), "[f]irst.txt")]).unwrap();
         assert_eq!(
             rows(&repo.status().staged),
-            [("*.txt", Added, Some(1), Some(0))]
+            [("[f]irst.txt", Added, Some(1), Some(0))]
         );
 
         stage(repo.path(), &repo.status().working).unwrap();
@@ -541,7 +565,7 @@ mod tests {
             fs::read_to_string(repo.path().join("first.txt")).unwrap(),
             "1\n"
         );
-        assert!(repo.path().join("gone.txt").exists() && !repo.path().join("*.txt").exists());
+        assert!(repo.path().join("gone.txt").exists() && !repo.path().join("[f]irst.txt").exists());
     }
 
     #[test]
