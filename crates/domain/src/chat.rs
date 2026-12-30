@@ -289,6 +289,16 @@ pub enum TurnEnd {
     Failed(String),
 }
 
+/// Claude Code saves a stop as a message of the user, which comes back when the
+/// session is resumed.
+fn is_interruption(message: &Message) -> bool {
+    message.images.is_empty()
+        && matches!(
+            message.text.trim(),
+            "[Request interrupted by user]" | "[Request interrupted by user for tool use]"
+        )
+}
+
 impl Chat {
     pub fn entries(&self) -> &[Entry] {
         &self.entries
@@ -549,6 +559,11 @@ impl Chat {
                 self.entries.push(Entry::Error(format!(
                     "The message was not delivered: {reason}"
                 )));
+            }
+            Update::UserChunk(chunk) if is_interruption(&chunk) => {
+                if self.entries.last() != Some(&Entry::Cancelled) {
+                    self.entries.push(Entry::Cancelled);
+                }
             }
             Update::UserChunk(chunk) => match self.entries.last_mut() {
                 Some(Entry::User(message)) if message.continues_with(&chunk) => {
@@ -882,6 +897,31 @@ mod tests {
         chat.apply(Update::PromptSent("again".into()));
         assert!(!chat.subagent_runs(1), "an earlier turn's subagent is done");
         assert!(chat.is_busy());
+    }
+
+    #[test]
+    fn a_saved_interruption_is_no_message_of_the_user() {
+        let mut chat = Chat::default();
+        for text in [
+            "hi",
+            "[Request interrupted by user]",
+            "again",
+            "[Request interrupted by user for tool use]",
+            "why does it say [Request interrupted by user]",
+        ] {
+            chat.apply(Update::UserChunk(message(text, text)));
+        }
+        let shown: Vec<_> = (chat.entries().iter())
+            .map(|entry| match entry {
+                Entry::User(message) => message.text.as_str(),
+                Entry::Cancelled => "cancelled",
+                entry => panic!("{entry:?}"),
+            })
+            .collect();
+        let quoted = "why does it say [Request interrupted by user]";
+        assert_eq!(shown, ["hi", "cancelled", "again", "cancelled", quoted]);
+        let sent: Vec<_> = chat.sent().into_iter().map(|it| it.text).collect();
+        assert_eq!(sent, ["hi", "again", quoted]);
     }
 
     #[test]

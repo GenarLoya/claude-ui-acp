@@ -159,6 +159,10 @@ The system SHALL list past sessions per project and SHALL reopen a past session 
 - **WHEN** a session is opening and its chat has no messages yet
 - **THEN** the chat shows skeleton placeholders where the messages go, until the session opens or a message arrives
 
+#### Scenario: Interrupted turn in the history
+- **WHEN** a resumed session has a turn that the user had stopped
+- **THEN** the chat shows it as cancelled, as when it was stopped, and not as a message of the user
+
 ### Requirement: Slash commands
 The message input SHALL list the commands that the session offers while the user types `/` and a command name at the start of a message. Each entry SHALL show the command's name and description. The list SHALL follow the changes that the agent reports.
 
