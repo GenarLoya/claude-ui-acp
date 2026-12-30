@@ -51,7 +51,7 @@ The Bots and Projects sections SHALL each have their own tabs, active tab and se
 - **THEN** that section shows with the chat active
 
 ### Requirement: Settings section
-The Settings icon SHALL show the settings like a section: the sidebar lists their pages, and the center area shows the chosen page in place of the tabs. The right panel and its icons SHALL be hidden meanwhile. Each change SHALL apply at once. Choosing another section SHALL show its tabs as they were.
+The Settings icon SHALL show the settings like a section: the sidebar lists their pages, Terminal among them, and the center area shows the chosen page in place of the tabs. The right panel and its icons SHALL be hidden meanwhile. Each change SHALL apply at once. Choosing another section SHALL show its tabs as they were.
 
 #### Scenario: Look at the settings and go back
 - **WHEN** the user has a chat open, chooses Settings, and then chooses Projects
@@ -64,6 +64,10 @@ The Settings icon SHALL show the settings like a section: the sidebar lists thei
 #### Scenario: Open a file from the settings
 - **WHEN** the user opens a file with quick open while the settings show
 - **THEN** the section from before shows, with the file in a tab
+
+#### Scenario: Terminal page
+- **WHEN** the user chooses Settings
+- **THEN** Terminal is one of the pages in the sidebar
 
 ### Requirement: Appearance
 The Appearance page of the settings SHALL let the user choose the mode (System, Light or Dark), a theme for light and one for dark from the themes that the app brings, the font of the interface and of code from the installed fonts, and their sizes. Each choice SHALL apply to the whole window at once and SHALL be kept across restarts. "Default" SHALL leave the interface in the system's font and code in the font that the app brings. A System theme SHALL follow the system when it turns light or dark.
@@ -81,11 +85,15 @@ The Appearance page of the settings SHALL let the user choose the mode (System, 
 - **THEN** code shows at that size at once
 
 ### Requirement: Center tabs
-The center area SHALL host tabs of two kinds, agent chats and files, which the user can activate, reorder and close.
+The center area SHALL host tabs of three kinds, agent chats, files and terminals, which the user can activate, reorder and close.
 
 #### Scenario: Close a running chat tab
 - **WHEN** the user closes the tab of a chat whose session is still running
 - **THEN** the tab closes and the session keeps running, still listed in the sidebar so it can be reopened
+
+#### Scenario: A terminal among the tabs
+- **WHEN** the user opens a terminal while a file tab is open
+- **THEN** the terminal shows as one more tab, which can be reordered and closed like the others
 
 ### Requirement: Persisted app state
 The app SHALL save projects, bots, panel visibility, sections and sizes, and the open tabs of each section to a local state store, and SHALL restore them on the next launch.
@@ -104,3 +112,32 @@ The app SHALL show the problems of the window, such as a failed save or rename, 
 #### Scenario: A problem happens
 - **WHEN** renaming a session fails
 - **THEN** an error toast with the reason appears, and the status bar does not show it
+
+### Requirement: Command palette
+The app SHALL offer a command palette, toggled with `secondary-shift-p`, that lists the actions available where the focus was, each with its readable name and its shortcut, filtered fuzzily as the user types, and runs the chosen one where the focus was.
+
+#### Scenario: Open and close
+- **WHEN** the user presses `secondary-shift-p`
+- **THEN** the palette opens with the focus in its field
+- **AND WHEN** the user presses Escape, presses `secondary-shift-p` again, or moves the focus out of it
+- **THEN** the palette closes and the focus goes back to where it was
+
+#### Scenario: Filter
+- **WHEN** the user types "left panel"
+- **THEN** "workspace: toggle left panel" is the first row and is chosen
+
+#### Scenario: Show the shortcut
+- **WHEN** the palette lists an action that has a shortcut where the focus was
+- **THEN** its row shows that shortcut on the right
+
+#### Scenario: Run in the right context
+- **WHEN** the user chooses a row with ↑/↓ and presses Enter, or clicks it
+- **THEN** the palette closes, the focus goes back to the element that had it, and the action runs there
+
+#### Scenario: Recent first
+- **WHEN** the user opens the palette with nothing typed after running actions from it
+- **THEN** those actions come first, the most recent at the top, and the others follow by name
+
+#### Scenario: One picker at a time
+- **WHEN** the user opens the palette while quick open shows, or quick open while the palette shows
+- **THEN** the one that showed closes
