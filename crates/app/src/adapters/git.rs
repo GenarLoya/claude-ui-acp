@@ -95,6 +95,10 @@ fn run(command: &mut Command, input: Option<&[u8]>) -> Result<Vec<u8>, String> {
     })
 }
 
+pub fn is_repository(folder: &Path) -> bool {
+    run(git(folder).args(["rev-parse", "--show-toplevel"]), None).is_ok()
+}
+
 /// `None` when `folder` is not in a repository.
 pub fn status(folder: &Path) -> Result<Option<Status>, String> {
     let root = match run(git(folder).args(["rev-parse", "--show-toplevel"]), None) {

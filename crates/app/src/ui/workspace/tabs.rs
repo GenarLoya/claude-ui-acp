@@ -99,6 +99,21 @@ impl Workspace {
         self.files.get(path).map(|file| file.view.clone())
     }
 
+    fn bot_owner(&self, owner: &Owner) -> Option<state::Bot> {
+        match owner {
+            Owner::Project(_) => None,
+            Owner::Bot(id) => self.state.bot(id).cloned(),
+        }
+    }
+
+    /// Shows a bot's avatar in its open chats as it is now.
+    pub(super) fn update_chat_avatars(&self, owner: &Owner, cx: &mut Context<Self>) {
+        for chat in self.chats.iter().filter(|chat| chat.owner == *owner) {
+            let bot = self.bot_owner(owner);
+            chat.view.update(cx, |view, cx| view.set_bot(bot, cx));
+        }
+    }
+
     /// What a bot's sessions get in addition to Claude Code's own prompt.
     pub(super) fn role(&self, owner: &Owner) -> Option<String> {
         match owner {
@@ -196,7 +211,12 @@ impl Workspace {
     ) {
         let launch = self.launch(&owner);
         let login = self.services.claude.login_command(&launch);
-        let view = cx.new(|cx| ChatView::new(session.clone(), login.into(), window, cx));
+        let bot = self.bot_owner(&owner);
+        let view = cx.new(|cx| {
+            let mut view = ChatView::new(session.clone(), login.into(), window, cx);
+            view.set_bot(bot, cx);
+            view
+        });
         let subscriptions = [
             cx.subscribe_in(&session, window, |this, session, event, window, cx| {
                 this.session_event(session, event, window, cx);
@@ -470,13 +490,15 @@ impl Workspace {
             }
             Some(state::Tab::Diff {
                 project,
+                repository,
                 path,
                 staged,
             }) => {
-                let key = (project.clone(), path.clone(), staged);
+                let folder = repository.unwrap_or(project);
+                let key = (folder.clone(), path.clone(), staged);
                 self.diffs
                     .entry(key)
-                    .or_insert_with(|| cx.new(|cx| DiffTab::new(project, path, staged, cx)));
+                    .or_insert_with(|| cx.new(|cx| DiffTab::new(folder, path, staged, cx)));
             }
             Some(state::Tab::File { .. } | state::Tab::Terminal { .. }) | None => {}
         }
@@ -506,13 +528,13 @@ impl Workspace {
             tabs.iter()
                 .any(|tab| matches!(tab, state::Tab::File { path: open, .. } if open == path))
         });
-        self.diffs.retain(|(project, path, staged), _| {
-            let tab = state::Tab::Diff {
-                project: project.clone(),
-                path: path.clone(),
-                staged: *staged,
-            };
-            tabs.contains(&&tab)
+        self.diffs.retain(|(folder, path, staged), _| {
+            tabs.iter().any(|tab| {
+                matches!(tab, state::Tab::Diff { project, repository, path: open, staged: of }
+                    if repository.as_ref().unwrap_or(project) == folder
+                        && open == path
+                        && of == staged)
+            })
         });
         // Dropping a terminal ends its shell.
         self.terminals.retain(|id, _| {
@@ -837,11 +859,16 @@ impl Workspace {
                 .map(|file| file.view.clone().into_any_element()),
             Some(state::Tab::Diff {
                 project,
+                repository,
                 path,
                 staged,
             }) => self
                 .diffs
-                .get(&(project.clone(), path.clone(), *staged))
+                .get(&(
+                    repository.as_ref().unwrap_or(project).clone(),
+                    path.clone(),
+                    *staged,
+                ))
                 .map(|diff| diff.clone().into_any_element()),
             Some(state::Tab::Terminal { id, .. }) => self
                 .terminals

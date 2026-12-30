@@ -40,6 +40,17 @@ The chat SHALL render user messages, streamed agent text as Markdown, thinking b
 - **WHEN** a tool call is pending or running
 - **THEN** its status is a grid of twinkling squares in the theme's primary color and its title fades in and out until it finishes; once done, its icon says what it did: a book for a read or search, a pencil for an edit, a terminal for a command and a wrench for any other tool
 
+### Requirement: Avatars
+The chat SHALL show who writes beside the messages: the user at the right of each of their messages, and who answers at the left of the first message of each answer. In the chats of a bot, who answers SHALL have the bot's avatar. The user SHALL have their desktop picture, or else the initial of their system user name.
+
+#### Scenario: Chat of a bot
+- **WHEN** a bot answers a message
+- **THEN** the user's avatar shows at the right of the message, and the bot's at the left of the answer
+
+#### Scenario: Edit the bot
+- **WHEN** the user changes the avatar of a bot whose chat is open
+- **THEN** the chat shows the new avatar at once
+
 ### Requirement: Prompting, steering and stop
 The user SHALL be able to send prompts, mention files with `@`, queue messages while a turn runs, steer a queued message into the running turn, and stop a running turn.
 
@@ -52,8 +63,23 @@ The user SHALL be able to send prompts, mention files with `@`, queue messages w
 - **THEN** the message leaves the queue and is sent to the agent as soon as the agent accepts it
 
 #### Scenario: Stop
-- **WHEN** the user presses stop during a turn
-- **THEN** the system sends an ACP cancel and the turn ends with a cancelled state
+- **WHEN** the user presses stop during a turn, or Escape in the message input
+- **THEN** the system sends an ACP cancel, the turn and its subagents stop, the turn ends with a cancelled state, and the draft stays
+
+#### Scenario: Escape with open suggestions
+- **WHEN** the user presses Escape while the input suggests files or commands
+- **THEN** only the suggestions close, and the turn goes on
+
+### Requirement: File suggestions
+While the user types `@` and part of a path, the message input SHALL suggest matching files and folders. Each suggestion SHALL show its name and a chip with the name of the folder that holds it.
+
+#### Scenario: Files with the same name
+- **WHEN** the user types `@mod` and both `widgets/mod.rs` and `two/mod.rs` exist
+- **THEN** both show as `mod.rs`, one with the chip `widgets` and the other with the chip `two`
+
+#### Scenario: Folder
+- **WHEN** the user picks a folder in the suggestions
+- **THEN** the input gets a mention of the folder's path
 
 ### Requirement: Managed message queue
 Messages queued during a turn SHALL be kept by the app in order until they are sent. The user SHALL be able to edit, delete and reorder them. When a turn ends normally, the system SHALL send the first queued message as a new prompt.

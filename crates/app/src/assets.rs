@@ -72,6 +72,7 @@ gpui_kit_assets::icon_assets!(
         Paperclip,
         Pencil,
         Shield,
+        Sparkles,
         SquareTerminal,
         Trash,
         Wrench

@@ -943,6 +943,13 @@ fn bots_are_created_edited_used_and_deleted(cx: &mut TestAppContext) {
     assert!(!app.shows("session-b2"), "a bot folds like a project");
     app.click("bot-fold-Notes");
 
+    // An open chat shows the bot's new picture at once.
+    app.update(|this, window, cx| this.edit_bot(Some(id.clone()), window, cx));
+    app.fill("Avatar", "🦀");
+    app.keys("enter");
+    let shown = app.update(|this, _, cx| this.chats[0].view.read(cx).bot().cloned());
+    assert_eq!(shown.unwrap().avatar.as_deref(), Some("🦀"));
+
     app.update(|this, window, cx| this.ask_remove_bot(&id, window, cx));
     assert_eq!(app.saved().bots.len(), 1, "it asks first");
     app.keys("enter");
@@ -1214,6 +1221,119 @@ fn the_git_panel_stages_commits_and_discards(cx: &mut TestAppContext) {
         app.wait_for("discarding", |app| app.shows("Changes-0"));
         assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap(), "2\n");
     }
+}
+
+#[gpui::test]
+fn the_git_panel_shows_the_state_of_each_folder(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    let project = app.add_project("app");
+    app.wait_for("no repository", |app| app.shows("not-a-repository"));
+    assert!(!app.shows("git-folders"), "one folder needs no list");
+
+    let (lib, docs) = (
+        app.folder.path().join("lib"),
+        app.folder.path().join("docs"),
+    );
+    for folder in [&lib, &docs] {
+        fs::create_dir(folder).unwrap();
+        repository(folder);
+    }
+    fs::write(docs.join("b.txt"), "new\n").unwrap();
+    let owner = Owner::Project(project.clone());
+    let folders = vec![lib.clone(), docs.clone()];
+    app.update(|this, window, cx| this.add_folders(&owner, folders, window, cx));
+    app.wait_for("each state", |app| {
+        app.shows("git-count-lib-0") && app.shows("git-count-docs-1")
+    });
+    assert!(app.shows("git-folder-app"));
+    assert!(app.shows("Changes-0"), "the first repository shows");
+
+    // Another folder's changes are followed, shown and staged there.
+    fs::write(lib.join("a.txt"), "2\n").unwrap();
+    app.wait_for("the change", |app| app.shows("git-count-lib-1"));
+    app.click("git-folder-docs");
+    assert!(app.shows("Changes-1"));
+    app.click("change-working-0");
+    app.wait_for("the diff", |app| app.shows("diff"));
+    let tab = Tab::Diff {
+        project: project.clone(),
+        repository: Some(docs.clone()),
+        path: "b.txt".into(),
+        staged: false,
+    };
+    let layout = app.state().layout;
+    assert_eq!((layout.tabs, layout.project), (vec![tab], Some(project)));
+    app.click("move-working-0");
+    app.wait_for("staging", |app| app.shows("Staged-1"));
+    assert!(app.shows("git-count-lib-1") && app.shows("git-count-docs-1"));
+
+    app.update(|this, window, cx| this.remove_folder(&owner, &docs, window, cx));
+    assert!(!app.shows("git-folder-docs") && app.shows("git-folder-lib"));
+}
+
+#[gpui::test]
+fn the_tree_marks_what_changed(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    let project = app.add_project("app");
+    fs::create_dir(project.join("src")).unwrap();
+    fs::write(project.join("src/new.txt"), "new\n").unwrap();
+    repository(&project);
+    let docs = app.folder.path().join("docs");
+    fs::create_dir(&docs).unwrap();
+    repository(&docs);
+    let owner = Owner::Project(project.clone());
+    let added = vec![docs.clone()];
+    app.update(|this, window, cx| this.add_folders(&owner, added, window, cx));
+    app.click("right-Files");
+    app.wait_for("the tree", |app| app.shows("tree-a.txt"));
+
+    fs::write(project.join("a.txt"), "2\n").unwrap();
+    app.wait_for("the change", |app| app.shows("tree-change-a.txt-M"));
+    assert!(app.shows("tree-dot-app") && !app.shows("tree-dot-docs"));
+    fs::write(project.join("src/other.txt"), "new\n").unwrap();
+    app.wait_for("the folder's dot", |app| app.shows("tree-dot-src"));
+    app.click("tree-src");
+    app.wait_for("the new file", |app| app.shows("tree-change-other.txt-U"));
+
+    fs::write(docs.join("b.txt"), "new\n").unwrap();
+    app.wait_for("the other folder's dot", |app| app.shows("tree-dot-docs"));
+
+    // Back as it was, nothing is marked.
+    fs::write(project.join("a.txt"), "1\n").unwrap();
+    app.wait_for("no change", |app| !app.shows("tree-change-a.txt-M"));
+    assert!(app.shows("tree-a.txt"));
+}
+
+#[gpui::test]
+fn files_and_folders_of_the_tree_drop_on_the_chat(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    let project = app.add_project("app");
+    fs::create_dir(project.join("src")).unwrap();
+    fs::write(project.join("notes.md"), "").unwrap();
+    app.click("new-session-app");
+    app.click("right-Files");
+    app.wait_for("the tree", |app| {
+        app.shows("tree-src") && app.shows("tree-notes.md")
+    });
+    for name in ["tree-src", "tree-notes.md", "tree-app"] {
+        let from = app.cx.debug_bounds(leak(name)).unwrap().center();
+        let to = app.cx.debug_bounds("center").unwrap().center();
+        let to = point(to.x - px(200.), to.y);
+        let none = Modifiers::default();
+        app.cx.simulate_mouse_down(from, MouseButton::Left, none);
+        for at in [point(from.x - px(20.), from.y), to] {
+            app.cx.simulate_mouse_move(at, MouseButton::Left, none);
+            app.settle();
+        }
+        app.cx.simulate_mouse_up(to, MouseButton::Left, none);
+        app.settle();
+        app.settle();
+    }
+    let text = app.update(|this, _, cx| this.chats[0].view.read(cx).draft(cx));
+    let expected = format!("@src @notes.md @{} ", project.display());
+    assert_eq!(text, expected);
+    // Dragging neither opens the file nor folds the folder.
+    assert_eq!(app.state().layout.tabs.len(), 1);
 }
 
 #[gpui::test]
@@ -2006,7 +2126,9 @@ fn the_other_folders_of_a_project_go_to_its_new_sessions(cx: &mut TestAppContext
     let docs = app.folder.path().join("docs");
     fs::create_dir_all(&docs).unwrap();
     let owner = Owner::Project(project.clone());
-    app.update(|this, _, cx| this.add_folders(&owner, vec![docs.clone(), project.clone()], cx));
+    app.update(|this, window, cx| {
+        this.add_folders(&owner, vec![docs.clone(), project.clone()], window, cx)
+    });
     let expected = std::slice::from_ref(&docs);
     assert_eq!(app.saved().projects[0].folders, expected, "not its own");
 
@@ -2026,7 +2148,7 @@ fn the_other_folders_of_a_project_go_to_its_new_sessions(cx: &mut TestAppContext
     assert!(!app.shows("tree-main.rs") && app.shows("tree-guide.md"));
     assert!(!app.shows("bot-folder"), "only for bots");
 
-    app.update(|this, _, cx| this.remove_folder(&owner, &docs, cx));
+    app.update(|this, window, cx| this.remove_folder(&owner, &docs, window, cx));
     assert!(app.saved().projects[0].folders.is_empty());
     assert!(!app.shows("tree-docs") && !app.shows("tree-guide.md"));
 }
@@ -2665,6 +2787,41 @@ fn files_save_on_their_own_in_the_chosen_auto_save_mode(cx: &mut TestAppContext)
         !app.shows("unsaved-0")
     });
     assert_eq!(saved(), "xxxxa\n");
+}
+
+#[gpui::test]
+fn the_menu_of_the_tree_removes_only_added_folders(cx: &mut TestAppContext) {
+    let mut app = Fixture::new(cx);
+    let project = app.add_project("app");
+    let docs = app.folder.path().join("docs");
+    fs::create_dir(&docs).unwrap();
+    app.click("right-Files");
+    app.wait_for("the tree", |app| app.shows("tree-app"));
+    assert!(!app.shows("other-folder"), "not the project's own");
+    let owner = Owner::Project(project);
+    let added = vec![docs.clone()];
+    app.update(|this, window, cx| this.add_folders(&owner, added, window, cx));
+    assert!(app.shows("other-folder"));
+
+    // The third item: a menu of two wraps to its first, which opens a terminal.
+    let mut pick_third = |name: &str| {
+        let center = app.cx.debug_bounds(leak(name)).unwrap().center();
+        let none = Modifiers::default();
+        app.cx.simulate_mouse_down(center, MouseButton::Right, none);
+        app.cx.simulate_mouse_up(center, MouseButton::Right, none);
+        app.settle();
+        for _ in 0..3 {
+            app.keys("down");
+        }
+        app.keys("enter");
+        app.saved().projects[0].folders.clone()
+    };
+    assert_eq!(pick_third("tree-app"), std::slice::from_ref(&docs));
+    assert!(pick_third("tree-docs").is_empty());
+    let tabs = app.state().layout.tabs;
+    assert!(matches!(tabs[..], [Tab::Terminal { .. }]), "{tabs:?}");
+    assert!(!app.shows("tree-docs") && !app.shows("other-folder"));
+    assert!(docs.is_dir(), "it stays on disk");
 }
 
 #[gpui::test]

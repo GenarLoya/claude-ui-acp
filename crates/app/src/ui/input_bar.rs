@@ -2,6 +2,7 @@
 //! and the buttons that send and stop.
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -15,10 +16,11 @@ use domain::{
     options::{Choice, OptionKind, SessionOption},
 };
 use gpui::{
-    Anchor, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription,
-    Task, Window, div, img, prelude::FluentBuilder as _, px, relative,
+    Anchor, AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity,
+    FontWeight, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, Task, Window, div, img, prelude::FluentBuilder as _, px,
+    relative,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
@@ -41,7 +43,7 @@ use crate::{
         git::{self, Branches},
     },
     session::{Phase, Session, SessionEvent},
-    ui::image_viewer::open_image,
+    ui::{image_viewer::open_image, path_row::path_row},
 };
 
 const MAX_MATCHES: usize = 8;
@@ -52,8 +54,10 @@ const CARD_RADIUS: f32 = 12.;
 pub struct InputBar {
     session: Entity<Session>,
     pub(super) text: Entity<TextareaState>,
-    /// The project's files, as of the last time a mention was started.
+    /// The project's files and folders, as of the last time a mention was started.
     files: Vec<String>,
+    /// Those of `files` that are folders.
+    file_folders: HashSet<String>,
     load_files: Option<Task<()>>,
     list: Option<List>,
     /// The commands that `list` was made from.
@@ -194,6 +198,7 @@ impl InputBar {
             session,
             text,
             files: Vec::new(),
+            file_folders: HashSet::new(),
             load_files: None,
             list: None,
             commands: Vec::new(),
@@ -373,6 +378,11 @@ impl InputBar {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub fn draft(&self, cx: &gpui::App) -> String {
+        self.text.read(cx).value().to_string()
+    }
+
     /// Attaches the images among `paths`, and mentions the other files.
     pub fn add_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let read = cx.background_spawn(async move {
@@ -403,7 +413,12 @@ impl InputBar {
 
     fn mention(&self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self.session.read(cx).cwd();
-        let path = path.strip_prefix(cwd).unwrap_or(path).display().to_string();
+        let path = match path.strip_prefix(cwd) {
+            // The session's own folder has no shorter name.
+            Ok(relative) if !relative.as_os_str().is_empty() => relative,
+            _ => path,
+        };
+        let path = path.display().to_string();
         let path = if cfg!(windows) {
             path.replace('\\', "/")
         } else {
@@ -492,22 +507,25 @@ impl InputBar {
         // Those of the other folders go by their whole path.
         let files = cx.background_spawn(async move {
             let mut files = project_files(&folder);
+            let mut folders: HashSet<_> = mention::folders(&files).into_iter().collect();
             for other in others {
                 let root = other.to_string_lossy().replace('\\', "/");
                 let root = root.trim_end_matches('/');
-                files.extend(
-                    project_files(&other)
-                        .iter()
-                        .map(|it| format!("{root}/{it}")),
-                );
+                let found = project_files(&other);
+                let whole = |it: &String| format!("{root}/{it}");
+                folders.extend(mention::folders(&found).iter().map(whole));
+                folders.insert(root.to_owned());
+                files.extend(found.iter().map(whole));
             }
-            files
+            files.extend(folders.iter().cloned());
+            (files, folders)
         });
         self.load_files = Some(cx.spawn(async move |this, cx| {
-            let files = files.await;
+            let (files, folders) = files.await;
             // The view is gone only when its window is closing.
             let _ = this.update(cx, |this, cx| {
                 this.files = files;
+                this.file_folders = folders;
                 if matches!(
                     &this.list,
                     Some(List {
@@ -576,13 +594,41 @@ impl InputBar {
             Items::Files(_) => ("mentions", "mention"),
             Items::Commands(_) => ("commands", "command"),
         };
-        let rows: Vec<(String, Option<String>)> = match &list.items {
-            Items::Files(files) => files.iter().map(|path| (path.clone(), None)).collect(),
+        let rows: Vec<AnyElement> = match &list.items {
+            Items::Files(files) => {
+                let root = self.session.read(cx).cwd().file_name().unwrap_or_default();
+                let root = root.to_string_lossy();
+                (files.iter())
+                    .map(|path| {
+                        let is_folder = self.file_folders.contains(path);
+                        path_row(path, &root, is_folder, cx).into_any_element()
+                    })
+                    .collect()
+            }
             Items::Commands(commands) => commands
                 .iter()
                 .map(|command| {
                     let description = command.description.lines().next();
-                    (format!("/{}", command.name), description.map(Into::into))
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_3()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("/{}", command.name)),
+                        )
+                        .children(description.map(|description| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(description.to_owned())
+                        }))
+                        .into_any_element()
                 })
                 .collect(),
         };
@@ -600,25 +646,15 @@ impl InputBar {
             .border_1()
             .border_color(cx.theme().border)
             .rounded(cx.theme().radius)
-            .children(rows.into_iter().enumerate().map(|(index, (text, detail))| {
+            .children(rows.into_iter().enumerate().map(|(index, content)| {
                 h_flex()
                     .id((item, index))
                     .debug_selector(move || format!("{item}-{index}"))
-                    .gap_3()
                     .px_2()
                     .py_1()
                     .cursor_pointer()
                     .when(index == list.selected, |row| row.bg(cx.theme().accent))
-                    .child(div().min_w_0().truncate().child(text))
-                    .children(detail.map(|detail| {
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(detail)
-                    }))
+                    .child(content)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(list) = &mut this.list {
                             list.selected = index;
@@ -1089,7 +1125,12 @@ impl Render for InputBar {
                 }
             }))
             .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                let session = this.session.read(cx);
+                let runs = session.is_running();
                 if this.dismiss(cx) {
+                    cx.stop_propagation();
+                } else if runs {
+                    this.session.read(cx).stop();
                     cx.stop_propagation();
                 }
             }))
@@ -1178,7 +1219,7 @@ impl Render for InputBar {
                                 div().debug_selector(|| "stop".into()).child(
                                     round(Button::new("stop"))
                                         .icon(IconName::Square)
-                                        .tooltip("Stop this turn")
+                                        .tooltip("Stop this turn (Esc)")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.session.read(cx).stop();
                                         })),
@@ -1347,6 +1388,27 @@ mod tests {
         harness.keys("enter", cx);
         let root = other.path().to_string_lossy().replace('\\', "/");
         assert_eq!(harness.text(cx), mention::text(&format!("{root}/gamma.md")));
+    }
+
+    #[gpui::test]
+    fn suggests_files_and_folders_with_the_folder_that_holds_them(cx: &mut TestAppContext) {
+        let (harness, cx) = open(cx);
+        let folder = harness.folder.path();
+        for file in ["one/widgets/mod.rs", "two/mod.rs"] {
+            let file = folder.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        cx.simulate_input("@mod");
+        settle(cx);
+        assert!(cx.debug_bounds("parent-widgets-mod.rs").is_some());
+        assert!(cx.debug_bounds("parent-two-mod.rs").is_some());
+        harness.keys("escape", cx);
+        cx.simulate_input(" @widg");
+        settle(cx);
+        assert!(cx.debug_bounds("parent-one-widgets").is_some());
+        harness.keys("enter", cx);
+        assert_eq!(harness.text(cx), "@mod @one/widgets ");
     }
 
     #[gpui::test]
@@ -1524,6 +1586,23 @@ mod tests {
 
         harness.send(Event::Chat(Update::TurnEnded(TurnEnd::Cancelled)), cx);
         assert!(cx.debug_bounds("stop").is_none());
+    }
+
+    #[gpui::test]
+    fn escape_stops_a_turn(cx: &mut TestAppContext) {
+        let (mut harness, cx) = open(cx);
+        harness.keys("escape", cx);
+        assert_eq!(harness.command(), None, "nothing runs");
+
+        harness.send(Event::Chat(Update::PromptSent("hi".into())), cx);
+        cx.simulate_input("see @al");
+        settle(cx);
+        assert!(cx.debug_bounds("mentions").is_some());
+        harness.keys("escape", cx);
+        assert_eq!(harness.command(), None, "it only closes the list");
+        harness.keys("escape", cx);
+        assert_eq!(harness.command(), Some(Command::Cancel));
+        assert_eq!(harness.text(cx), "see @al", "the draft stays");
     }
 
     #[gpui::test]

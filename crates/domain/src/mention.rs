@@ -1,6 +1,6 @@
 //! `@` mentions of files in a message.
 
-use std::{cmp::Reverse, ops::Range};
+use std::{cmp::Reverse, collections::BTreeSet, ops::Range};
 
 /// The mention being typed before the byte offset `cursor`: its range, with the
 /// `@`, and the text after the `@`.
@@ -23,6 +23,22 @@ pub fn text(path: &str) -> String {
     } else {
         format!("@{path} ")
     }
+}
+
+/// The folders that hold `files`, each once, as paths with `/`.
+pub fn folders(files: &[String]) -> BTreeSet<String> {
+    let mut folders = BTreeSet::new();
+    for file in files {
+        let mut path = file.as_str();
+        while let Some((folder, _)) = path.rsplit_once('/') {
+            // Those above a known folder are known too.
+            if folder.is_empty() || !folders.insert(folder.to_owned()) {
+                break;
+            }
+            path = folder;
+        }
+    }
+    folders
 }
 
 /// The `limit` best matches of `query` in `files`, whose paths use `/`.
@@ -94,6 +110,12 @@ mod tests {
             ["src/main.rs", "src/domain.rs", "main/z.rs", "m/a/i/n.rs"]
         );
         assert_eq!(search(&files, "", 2), ["b.txt", "main/z.rs"]);
+    }
+
+    #[test]
+    fn lists_the_folders_of_files_once() {
+        let files = ["a.rs", "src/ui/b.rs", "src/c.rs", "src/ui/d.rs"].map(String::from);
+        assert_eq!(Vec::from_iter(folders(&files)), ["src", "src/ui"]);
     }
 
     #[test]

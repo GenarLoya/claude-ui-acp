@@ -18,6 +18,7 @@ use domain::{
         ToolStatus,
     },
     form::FormAnswer,
+    state::Bot,
 };
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClipboardItem, Context, Entity,
@@ -40,6 +41,8 @@ use gpui_component::{
 use similar::TextDiff;
 
 use super::{
+    avatar::{bot_avatar, claude_avatar, user_avatar},
+    file_tree::DraggedPath,
     image_viewer::open_image,
     input_bar::{InputBar, picture},
     question::Question,
@@ -98,8 +101,14 @@ enum Body {
 /// The widest that the messages and the input get.
 const THREAD_WIDTH: f32 = 820.;
 
+const AVATAR_SIZE: f32 = 28.;
+/// The room for the avatars at each side of the messages.
+const GUTTER: f32 = AVATAR_SIZE + 12.;
+
 pub struct ChatView {
     session: Entity<Session>,
+    /// Who answers; `None` is Claude itself.
+    bot: Option<Bot>,
     /// One for each chat entry.
     rows: Vec<Row>,
     scroller: Entity<MessageScrollerState>,
@@ -142,6 +151,7 @@ impl ChatView {
             rows: Vec::new(),
             input: cx.new(|cx| InputBar::new(session.clone(), window, cx)),
             login_command,
+            bot: None,
             subagent: None,
             prompt_open: false,
             running_open: false,
@@ -156,6 +166,17 @@ impl ChatView {
         this
     }
 
+    #[cfg(test)]
+    pub fn bot(&self) -> Option<&Bot> {
+        self.bot.as_ref()
+    }
+
+    /// Shows `bot` as who answers.
+    pub fn set_bot(&mut self, bot: Option<Bot>, cx: &mut Context<Self>) {
+        self.bot = bot;
+        cx.notify();
+    }
+
     pub fn session(&self) -> &Entity<Session> {
         &self.session
     }
@@ -164,6 +185,11 @@ impl ChatView {
     pub fn attach(&self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.input
             .update(cx, |input, cx| input.add_files(paths, window, cx));
+    }
+
+    #[cfg(test)]
+    pub fn draft(&self, cx: &gpui::App) -> String {
+        self.input.read(cx).draft(cx)
     }
 
     /// Puts the cursor in the message input.
@@ -290,9 +316,9 @@ impl ChatView {
         Some(
             div()
                 .w_full()
-                .max_w(px(THREAD_WIDTH))
+                .max_w(px(THREAD_WIDTH + 2. * (GUTTER + 12.)))
                 .mx_auto()
-                .px_3()
+                .px(px(GUTTER + 12.))
                 .pb_2()
                 .child(
                     h_flex()
@@ -489,6 +515,53 @@ impl ChatView {
         }
     }
 
+    /// Whether the message of Claude at `index` is the first of its turn that
+    /// shows, which has the avatar.
+    fn starts_answer(&self, index: usize, cx: &App) -> bool {
+        let chat = self.session.read(cx).chat();
+        let start = chat.turn_of(index).map_or(0, |user| {
+            let open = self.rows.get(user).and_then(|row| row.open) == Some(true);
+            let folded = chat.work(user).filter(|_| !open);
+            folded.map_or(user + 1, |work| work.end)
+        });
+        let before = chat.entries().get(start..index).unwrap_or_default();
+        !before.iter().any(|entry| matches!(entry, Entry::Agent(_)))
+    }
+
+    /// Who wrote the message at `index`, beside its first line: the user at the
+    /// right, and who answers at the left.
+    fn render_avatar(
+        &self,
+        index: usize,
+        entry: &Entry,
+        cx: &App,
+    ) -> Option<impl IntoElement + use<>> {
+        let size = px(AVATAR_SIZE);
+        let (mine, avatar) = match entry {
+            Entry::User(_) => (true, user_avatar(size, cx)),
+            Entry::Agent(_) if self.starts_answer(index, cx) => {
+                let avatar = match &self.bot {
+                    Some(bot) => bot_avatar(bot, size, cx),
+                    None => claude_avatar(size, cx),
+                };
+                (false, avatar)
+            }
+            _ => return None,
+        };
+        let side = if mine { "user" } else { "agent" };
+        Some(
+            div()
+                .debug_selector(move || format!("avatar-{side}-{index}"))
+                .absolute()
+                .map(|avatar| match mine {
+                    // The user's text has a card around it.
+                    true => avatar.top(px(6.)).right(px(-GUTTER)),
+                    false => avatar.top(px(-2.)).left(px(-GUTTER)),
+                })
+                .child(avatar),
+        )
+    }
+
     fn render_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let (Some(entry), Some(row)) = (
             self.session.read(cx).chat().entries().get(index),
@@ -506,6 +579,7 @@ impl ChatView {
         }
         let work = self.session.read(cx).chat().work(index);
         let muted = cx.theme().muted_foreground;
+        let avatar = self.render_avatar(index, entry, cx);
         let content = match entry {
             Entry::User(message) => v_flex()
                 .child(self.render_user(index, row, cx))
@@ -580,12 +654,19 @@ impl ChatView {
                 .into_any_element(),
         };
         div()
-            .debug_selector(move || format!("entry-{index}"))
             .w_full()
-            .max_w(px(THREAD_WIDTH))
+            .max_w(px(THREAD_WIDTH + 2. * GUTTER))
             .mx_auto()
+            .px(px(GUTTER))
             .pb_3()
-            .child(content)
+            .child(
+                div()
+                    .debug_selector(move || format!("entry-{index}"))
+                    .relative()
+                    .w_full()
+                    .child(content)
+                    .children(avatar),
+            )
             .into_any_element()
     }
 
@@ -839,9 +920,9 @@ impl ChatView {
             v_flex()
                 .debug_selector(|| "chat-skeleton".into())
                 .size_full()
-                .max_w(px(THREAD_WIDTH))
+                .max_w(px(THREAD_WIDTH + 2. * (GUTTER + 12.)))
                 .mx_auto()
-                .px_3()
+                .px(px(GUTTER + 12.))
                 .py_4()
                 .gap_6()
                 // A message of the user at the right, then the replies.
@@ -942,6 +1023,10 @@ impl Render for ChatView {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.attach(paths.paths().to_vec(), window, cx);
             }))
+            .drag_over::<DraggedPath>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+            .on_drop(cx.listener(|this, dragged: &DraggedPath, window, cx| {
+                this.attach(vec![dragged.path.clone()], window, cx);
+            }))
             .child(div().flex_1().min_h_0().map(|area| {
                 match self.render_skeleton(cx) {
                     Some(skeleton) => area.child(skeleton),
@@ -960,8 +1045,9 @@ impl Render for ChatView {
                 // The input keeps its margin, which matches the padding of the rows.
                 div()
                     .w_full()
-                    .max_w(px(THREAD_WIDTH + 24.))
+                    .max_w(px(THREAD_WIDTH + 24. + 2. * GUTTER))
                     .mx_auto()
+                    .px(px(GUTTER))
                     .child(self.input.clone()),
             )
             // The subagent's drawer rises over the chat.
@@ -1394,6 +1480,51 @@ mod tests {
                 "{width}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn avatars_show_who_writes_beside_the_messages(cx: &mut TestAppContext) {
+        let (events, _, _, cx) = open(cx);
+        let send = |update, cx: &mut VisualTestContext| {
+            events.unbounded_send(Event::Chat(update)).unwrap();
+            settle(cx);
+        };
+        let agent = |id: &str, text: &str| {
+            Update::AgentChunk(Message {
+                id: Some(id.into()),
+                ..chunk(text)
+            })
+        };
+        send(Update::PromptSent("hi".into()), cx);
+        send(agent("a", "Let me look."), cx);
+        send(
+            Update::Tool(ToolUpdate {
+                id: "t".into(),
+                title: Some("ls".into()),
+                status: Some(ToolStatus::Done),
+                ..ToolUpdate::default()
+            }),
+            cx,
+        );
+        send(agent("b", "Done."), cx);
+        let bounds = |cx: &mut VisualTestContext, name| cx.debug_bounds(name);
+        let (user, message) = (bounds(cx, "avatar-user-0"), bounds(cx, "entry-0"));
+        assert!(user.unwrap().left() > message.unwrap().right());
+        let (claude, answer) = (bounds(cx, "avatar-agent-1"), bounds(cx, "entry-1"));
+        assert!(claude.unwrap().right() < answer.unwrap().left());
+        assert!(claude.unwrap().left() >= px(0.) && user.unwrap().right() <= px(900.));
+        assert!(bounds(cx, "avatar-agent-3").is_none(), "once in a turn");
+
+        // With the work folded, the answer is the first message that shows.
+        send(Update::TurnEnded(TurnEnd::Done), cx);
+        assert!(bounds(cx, "avatar-agent-1").is_none());
+        assert!(bounds(cx, "avatar-agent-3").is_some());
+        // In a narrow chat they still fit.
+        cx.simulate_resize(size(px(400.), px(700.)));
+        settle(cx);
+        let user = bounds(cx, "avatar-user-0").unwrap();
+        assert!(user.right() <= px(400.), "{user:?}");
+        assert!(bounds(cx, "avatar-agent-3").unwrap().left() >= px(0.));
     }
 
     #[gpui::test]

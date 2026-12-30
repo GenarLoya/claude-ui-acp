@@ -17,24 +17,27 @@ use ignore::gitignore::Gitignore;
 
 use super::Workspace;
 use crate::{
-    adapters::watch::watch,
+    adapters::{git, watch::watch},
     ui::{
         agents_panel::{AgentsEvent, AgentsPanel},
         file_tree::{FileTree, TreeEvent},
-        git_panel::{GitEvent, GitPanel},
+        git_folders::{FolderEvent, GitFolders},
+        git_panel::GitEvent,
     },
 };
 
 pub(super) struct ProjectPanels {
-    pub(super) git: Entity<GitPanel>,
+    pub(super) git: Entity<GitFolders>,
     pub(super) files: Entity<FileTree>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 /// Follows the changes on disk in the active project.
 pub(super) struct ProjectWatch {
     folder: PathBuf,
     _task: Task<()>,
+    /// Follow its other folders that are in a repository.
+    others: Vec<(PathBuf, Task<()>)>,
 }
 
 impl Workspace {
@@ -71,9 +74,12 @@ impl Workspace {
         if self.watch.as_ref().map(|watch| &watch.folder) == folder.as_ref() {
             return;
         }
-        self.watch = folder
-            .as_ref()
-            .map(|folder| watch_project(folder.clone(), cx));
+        self.watch = folder.as_ref().map(|folder| ProjectWatch {
+            folder: folder.clone(),
+            _task: watch_folder(folder.clone(), folder.clone(), cx),
+            others: Vec::new(),
+        });
+        self.watch_others(cx);
         let Some(folder) = folder else { return };
         if let Some(panels) = self.project_panels.get(&folder) {
             // Nothing watched them while another project was active.
@@ -81,8 +87,8 @@ impl Workspace {
             panels.files.update(cx, |files, cx| files.refresh(cx));
             return;
         }
-        let git = cx.new(|cx| GitPanel::new(folder.clone(), window, cx));
         let (others, bot) = (self.other_folders(&folder), self.bot_of(&folder));
+        let git = cx.new(|cx| GitFolders::new(folder.clone(), others.clone(), window, cx));
         let files = cx.new(|cx| {
             let mut files = FileTree::new(folder.clone(), cx);
             files.set_others(others, cx);
@@ -90,14 +96,21 @@ impl Workspace {
             files
         });
         let (git_folder, tree_folder) = (folder.clone(), folder.clone());
+        let marked = files.downgrade();
         let subscriptions = [
+            cx.observe(&git, move |_, git, cx| {
+                let changes = git.read(cx).changed_paths(cx);
+                // The tree is gone when its project was removed.
+                let _ = marked.update(cx, |files, cx| files.set_changes(changes, cx));
+            }),
             cx.subscribe_in(
                 &git,
                 window,
-                move |this, _, event, window, cx| match event {
+                move |this, _, FolderEvent { folder, event }, window, cx| match event {
                     GitEvent::OpenDiff { path, staged } => {
                         let tab = state::Tab::Diff {
                             project: git_folder.clone(),
+                            repository: (*folder != git_folder).then(|| folder.clone()),
                             path: path.clone(),
                             staged: *staged,
                         };
@@ -116,6 +129,14 @@ impl Workspace {
                     TreeEvent::RevealActive => this.reveal_active_file(cx),
                     TreeEvent::OpenTerminal(folder) => {
                         this.open_terminal(tree_folder.clone(), folder, window, cx);
+                    }
+                    TreeEvent::RemoveFolder(folder) => {
+                        // The tree shows those of all that run in its folder.
+                        for owner in this.known_owners() {
+                            if this.folder(&owner).as_ref() == Some(&tree_folder) {
+                                this.remove_folder(&owner, folder, window, cx);
+                            }
+                        }
                     }
                 },
             ),
@@ -153,18 +174,43 @@ impl Workspace {
             .cloned()
     }
 
-    /// Shows the other folders of `owner`, and its bot, in its Files tab.
-    pub(super) fn update_other_folders(&self, owner: &Owner, cx: &mut Context<Self>) {
+    /// Follows the other folders of the active project, and only those.
+    fn watch_others(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.watch.as_ref().map(|watch| watch.folder.clone()) else {
+            return;
+        };
+        let folders = self.other_folders(&project);
+        let Some(watch) = &mut self.watch else { return };
+        watch.others.retain(|(folder, _)| folders.contains(folder));
+        for folder in folders {
+            if !watch.others.iter().any(|(watched, _)| *watched == folder) {
+                let task = watch_folder(project.clone(), folder.clone(), cx);
+                watch.others.push((folder, task));
+            }
+        }
+    }
+
+    /// Shows the other folders of `owner`, and its bot, in its panels.
+    pub(super) fn update_other_folders(
+        &mut self,
+        owner: &Owner,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(folder) = self.folder(owner) else {
             return;
         };
         if let Some(panels) = self.project_panels.get(&folder) {
             let (others, bot) = (self.other_folders(&folder), self.bot_of(&folder));
+            panels
+                .git
+                .update(cx, |git, cx| git.set_others(others.clone(), window, cx));
             panels.files.update(cx, |files, cx| {
                 files.set_others(others, cx);
                 files.set_bot(bot, cx);
             });
         }
+        self.watch_others(cx);
     }
 
     pub(super) fn follow_agents(
@@ -196,23 +242,28 @@ impl Workspace {
         self.save(cx);
     }
 
+    /// Something changed in `folder`, which is that of `project` or another
+    /// one that it has.
     fn project_changed(
         &mut self,
+        project: &Path,
         folder: &Path,
         paths: &[PathBuf],
         git: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(panels) = self.project_panels.get(folder) else {
+        let Some(panels) = self.project_panels.get(project) else {
             return;
         };
         panels
             .files
             .update(cx, |files, cx| files.changed(paths, cx));
         if git {
-            panels.git.update(cx, |git, cx| git.refresh_soon(cx));
-            for ((project, ..), diff) in &self.diffs {
-                if project == folder {
+            panels
+                .git
+                .update(cx, |git, cx| git.refresh_folder(folder, cx));
+            for ((repository, ..), diff) in &self.diffs {
+                if repository == folder {
                     diff.update(cx, |diff, cx| diff.refresh(cx));
                 }
             }
@@ -294,19 +345,24 @@ fn concerns_git(path: &Path, folder: &Path, ignored: &Gitignore) -> bool {
     }
 }
 
-fn watch_project(folder: PathBuf, cx: &mut Context<Workspace>) -> ProjectWatch {
-    let watched = folder.clone();
-    let task = cx.spawn(async move |this, cx| {
+/// Follows `folder`, which is that of `project` or another one that it has. The
+/// others can be as large as a home folder, so only repositories are followed.
+fn watch_folder(project: PathBuf, watched: PathBuf, cx: &mut Context<Workspace>) -> Task<()> {
+    cx.spawn(async move |this, cx| {
         let started = cx
             .background_spawn({
-                let folder = watched.clone();
+                let (folder, is_other) = (watched.clone(), watched != project);
                 // Large folders take a while.
                 async move {
+                    if is_other && !git::is_repository(&folder) {
+                        return None;
+                    }
                     let (ignored, _) = Gitignore::new(folder.join(".gitignore"));
-                    watch(&folder, true).map(|started| (started, ignored))
+                    Some(watch(&folder, true).map(|started| (started, ignored)))
                 }
             })
             .await;
+        let Some(started) = started else { return };
         let ((_watch, mut changes), ignored) = match started {
             Ok(started) => started,
             Err(error) => {
@@ -324,17 +380,13 @@ fn watch_project(folder: PathBuf, cx: &mut Context<Workspace>) -> ProjectWatch {
                 .iter()
                 .any(|path| concerns_git(path, &watched, &ignored));
             let changed = |this: &mut Workspace, cx: &mut Context<Workspace>| {
-                this.project_changed(&watched, &paths, git, cx);
+                this.project_changed(&project, &watched, &paths, git, cx);
             };
             if this.update(cx, changed).is_err() {
                 return;
             }
         }
-    });
-    ProjectWatch {
-        folder,
-        _task: task,
-    }
+    })
 }
 
 #[cfg(test)]

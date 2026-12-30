@@ -17,6 +17,25 @@ The Git panel SHALL show the active project's working-tree changes and staged ch
 - **WHEN** the active project is not inside a Git repository
 - **THEN** the panel says so and shows no change lists
 
+### Requirement: State of each folder
+When the project or bot has other folders, the Git panel SHALL list each folder with its branch and its number of changed files, or that it is in no repository. Choosing a folder SHALL show its changes below, to stage, discard and commit there. Until the user chooses one, the first folder in a repository SHALL show.
+
+#### Scenario: Several folders
+- **WHEN** a project has the other folders `lib`, without changes, and `docs`, with one changed file
+- **THEN** the panel lists the three folders, with 0 at `lib` and 1 at `docs`
+
+#### Scenario: Choose a folder
+- **WHEN** the user clicks `docs` in the list
+- **THEN** its changes show, and a commit made there goes to the repository of `docs`
+
+#### Scenario: Change in another folder
+- **WHEN** a file changes in another folder that is in a repository
+- **THEN** its count updates within two seconds without a manual refresh
+
+#### Scenario: One folder
+- **WHEN** the project has no other folders
+- **THEN** no list of folders shows
+
 ### Requirement: Stage, unstage and discard
 The user SHALL be able to stage or unstage one file or all files, and discard working-tree changes to one file after confirming.
 

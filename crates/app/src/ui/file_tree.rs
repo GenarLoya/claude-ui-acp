@@ -7,7 +7,7 @@ use std::{
 };
 
 use gpui::{
-    App, AppContext as _, Context, EventEmitter, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, Div, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
     Styled as _, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px,
     uniform_list,
@@ -23,12 +23,36 @@ use gpui_component::{
 use domain::state::Bot;
 
 use crate::{
-    adapters::files::{Entry, list_folder},
-    ui::avatar::bot_avatar,
+    adapters::{
+        files::{Entry, list_folder},
+        git::ChangeKind,
+    },
+    ui::{avatar::bot_avatar, git_panel::change_mark},
 };
 
 const ROW_HEIGHT: f32 = 24.;
 const INDENT: f32 = 14.;
+
+/// A file or folder of the tree being dragged, such as to a chat.
+#[derive(Clone)]
+pub struct DraggedPath {
+    pub path: PathBuf,
+    name: SharedString,
+}
+
+impl Render for DraggedPath {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1()
+            .text_sm()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(self.name.clone())
+    }
+}
 
 pub enum TreeEvent {
     OpenFile(PathBuf),
@@ -36,6 +60,8 @@ pub enum TreeEvent {
     RevealActive,
     /// Open a terminal in a folder.
     OpenTerminal(PathBuf),
+    /// Take one of the other folders out of the project or bot.
+    RemoveFolder(PathBuf),
 }
 
 pub struct FileTree {
@@ -46,6 +72,10 @@ pub struct FileTree {
     bot: Option<Bot>,
     /// The expanded folders. An empty list can also be one still being read.
     folders: HashMap<PathBuf, Vec<Entry>>,
+    /// The files that git reports as changed.
+    changes: HashMap<PathBuf, ChangeKind>,
+    /// The folders that hold any of them, each with the change that its dot shows.
+    changed_folders: HashMap<PathBuf, ChangeKind>,
     show_ignored: bool,
     selected: Option<PathBuf>,
     /// Scroll to the selected entry when its folder has been read.
@@ -63,6 +93,8 @@ impl FileTree {
             others: Vec::new(),
             bot: None,
             folders: HashMap::new(),
+            changes: HashMap::new(),
+            changed_folders: HashMap::new(),
             show_ignored: false,
             selected: None,
             reveal: false,
@@ -90,6 +122,28 @@ impl FileTree {
             self.bot = bot;
             cx.notify();
         }
+    }
+
+    /// Marks the files that changed since the last commit, and their folders.
+    pub fn set_changes(&mut self, changes: HashMap<PathBuf, ChangeKind>, cx: &mut Context<Self>) {
+        if changes == self.changes {
+            return;
+        }
+        self.changed_folders.clear();
+        for (path, kind) in &changes {
+            let kind = folder_change(*kind);
+            for folder in path.ancestors().skip(1) {
+                let shown = self
+                    .changed_folders
+                    .entry(folder.to_owned())
+                    .or_insert(kind);
+                if urgency(kind) > urgency(*shown) {
+                    *shown = kind;
+                }
+            }
+        }
+        self.changes = changes;
+        cx.notify();
     }
 
     fn expand(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
@@ -254,6 +308,19 @@ impl FileTree {
         let selector = format!("tree-{name}");
         let (clicked, path) = (entry.clone(), entry.path.clone());
         let (tree, is_folder) = (cx.weak_entity(), entry.is_folder);
+        // The first folder is where the sessions run, so it stays.
+        let is_other = depth == 0 && entry.path != self.root;
+        let change = if is_folder {
+            self.changed_folders.get(&entry.path)
+        } else {
+            self.changes.get(&entry.path)
+        };
+        let mark = change.map(|kind| change_mark(*kind, cx));
+        let mark_selector = format!("tree-{}-{name}", if is_folder { "dot" } else { "change" });
+        let dragged = DraggedPath {
+            path: entry.path.clone(),
+            name: name.clone().into(),
+        };
         h_flex()
             .id(("tree", index))
             .debug_selector(move || selector)
@@ -271,18 +338,43 @@ impl FileTree {
             })
             .hover(|row| row.bg(cx.theme().accent))
             .on_click(cx.listener(move |this, _, _, cx| this.click(&clicked, cx)))
+            .on_drag(dragged, |dragged, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| dragged.clone())
+            })
             .child(
                 Icon::new(icon)
                     .xsmall()
                     .text_color(cx.theme().muted_foreground),
             )
-            .child(div().min_w_0().truncate().child(name))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .when_some(mark, |label, (_, color, _)| label.text_color(color))
+                    .child(name),
+            )
             .when(depth == 0 && entry.path == self.root, |row| {
                 row.children(self.bot.as_ref().map(|bot| render_bot_badge(bot, cx)))
             })
+            .when(is_other, |row| row.child(render_other_badge(cx)))
+            .when_some(mark, |row, (letter, color, _)| {
+                let mark = div()
+                    .debug_selector(move || match is_folder {
+                        true => mark_selector,
+                        false => format!("{mark_selector}-{letter}"),
+                    })
+                    .flex_none()
+                    .ml_auto();
+                row.child(if is_folder {
+                    mark.size(px(6.)).mr(px(2.)).rounded_full().bg(color)
+                } else {
+                    mark.text_xs().text_color(color).child(letter)
+                })
+            })
             .context_menu(move |menu, _, _| {
-                let (reveal, folder) = (path.clone(), path.clone());
-                let tree = tree.clone();
+                let (reveal, folder, removed) = (path.clone(), path.clone(), path.clone());
+                let (tree, remover) = (tree.clone(), tree.clone());
                 menu.when(is_folder, |menu| {
                     menu.item(
                         PopupMenuItem::new("Open in terminal").on_click(move |_, _, cx| {
@@ -296,6 +388,16 @@ impl FileTree {
                     PopupMenuItem::new("Show in file manager")
                         .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
                 )
+                .when(is_other, |menu| {
+                    menu.separator()
+                        .item(PopupMenuItem::new("Remove from workspace").on_click(
+                            move |_, _, cx| {
+                                let folder = removed.clone();
+                                let _ = remover
+                                    .update(cx, |_, cx| cx.emit(TreeEvent::RemoveFolder(folder)));
+                            },
+                        ))
+                })
             })
     }
 }
@@ -362,19 +464,49 @@ impl Render for FileTree {
     }
 }
 
+/// What the folder of a file with this change shows: only whether something
+/// conflicts, changed, or is just new.
+fn folder_change(kind: ChangeKind) -> ChangeKind {
+    match kind {
+        ChangeKind::Conflicted => ChangeKind::Conflicted,
+        ChangeKind::Added | ChangeKind::Untracked => ChangeKind::Untracked,
+        ChangeKind::Modified | ChangeKind::Deleted | ChangeKind::Renamed => ChangeKind::Modified,
+    }
+}
+
+fn urgency(kind: ChangeKind) -> u8 {
+    match kind {
+        ChangeKind::Conflicted => 2,
+        ChangeKind::Modified | ChangeKind::Deleted | ChangeKind::Renamed => 1,
+        ChangeKind::Added | ChangeKind::Untracked => 0,
+    }
+}
+
 /// Marks the own folder of a bot.
 fn render_bot_badge(bot: &Bot, cx: &App) -> impl IntoElement {
+    badge("bot-folder", cx)
+        .pl_0p5()
+        .child(bot_avatar(bot, px(14.), cx))
+        .child("bot folder")
+}
+
+/// Marks a folder that the user added to the project or bot.
+fn render_other_badge(cx: &App) -> impl IntoElement {
+    badge("other-folder", cx)
+        .pl_1p5()
+        .child(Icon::new(IconName::Plus).xsmall())
+        .child("added folder")
+}
+
+fn badge(selector: &'static str, cx: &App) -> Div {
     h_flex()
-        .debug_selector(|| "bot-folder".into())
+        .debug_selector(move || selector.into())
         .flex_none()
         .gap_1()
-        .pl_0p5()
         .pr_1p5()
         .rounded_full()
         .border_1()
         .border_color(cx.theme().border)
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .child(bot_avatar(bot, px(14.), cx))
-        .child("bot folder")
 }

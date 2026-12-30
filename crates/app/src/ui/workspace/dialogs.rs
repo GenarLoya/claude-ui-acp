@@ -48,8 +48,8 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = paths.await;
             // The window is closing if this fails.
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(Ok(Some(paths))) => this.add_folders(&owner, paths, cx),
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Ok(Some(paths))) => this.add_folders(&owner, paths, window, cx),
                 Ok(Err(error)) => {
                     this.notice(format!("Cannot open the folder picker: {error}"), cx);
                 }
@@ -64,19 +64,26 @@ impl Workspace {
         &mut self,
         owner: &Owner,
         paths: Vec<PathBuf>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         for path in paths {
             self.state.add_folder(owner, path);
         }
-        self.update_other_folders(owner, cx);
+        self.update_other_folders(owner, window, cx);
         self.save(cx);
         cx.notify();
     }
 
-    pub(super) fn remove_folder(&mut self, owner: &Owner, path: &Path, cx: &mut Context<Self>) {
+    pub(super) fn remove_folder(
+        &mut self,
+        owner: &Owner,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.state.remove_folder(owner, path);
-        self.update_other_folders(owner, cx);
+        self.update_other_folders(owner, window, cx);
         self.save(cx);
         cx.notify();
     }
@@ -178,14 +185,15 @@ impl Workspace {
         let models = self.models.clone();
         let home = self.services.home.clone();
         let form = cx.new(|cx| {
-            let save = move |draft, _: &mut Window, cx: &mut gpui::App| {
+            let save = move |draft, window: &mut Window, cx: &mut gpui::App| {
                 this.update(cx, |this, cx| {
                     let id = this
                         .state
                         .save_bot(id.as_deref(), draft)
                         .map_err(|e| e.to_string())?;
                     let owner = Owner::Bot(id);
-                    this.update_other_folders(&owner, cx);
+                    this.update_other_folders(&owner, window, cx);
+                    this.update_chat_avatars(&owner, cx);
                     this.read_past_sessions(vec![owner], cx);
                     this.check_folders();
                     this.save(cx);

@@ -1,12 +1,13 @@
-//! The Git tab of the right panel: changes, staging and commits of one folder.
+//! Changes, staging and commits of one folder, in the Git tab of the right panel.
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
@@ -26,6 +27,7 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 
 const ROW_HEIGHT: f32 = 28.;
 
+#[derive(Clone)]
 pub enum GitEvent {
     OpenDiff {
         path: PathBuf,
@@ -48,8 +50,23 @@ enum Row {
     Change { staged: bool, index: usize },
 }
 
+/// The letter, color and name of a kind of change.
+pub fn change_mark(kind: ChangeKind, cx: &App) -> (&'static str, Hsla, &'static str) {
+    let theme = cx.theme();
+    match kind {
+        ChangeKind::Modified => ("M", theme.warning, "Modified"),
+        ChangeKind::Added => ("A", theme.success, "Added"),
+        ChangeKind::Deleted => ("D", theme.danger, "Deleted"),
+        ChangeKind::Renamed => ("R", theme.info, "Renamed"),
+        ChangeKind::Untracked => ("U", theme.success, "Untracked"),
+        ChangeKind::Conflicted => ("!", theme.danger, "Conflicted"),
+    }
+}
+
 pub struct GitPanel {
     folder: PathBuf,
+    /// `folder` without symbolic links, as git writes it.
+    real_folder: PathBuf,
     loaded: Loaded,
     reading: bool,
     /// Something changed while reading.
@@ -79,6 +96,7 @@ impl GitPanel {
                 _ => {}
             });
         let mut this = Self {
+            real_folder: folder.clone(),
             folder,
             loaded: Loaded::Loading,
             reading: false,
@@ -116,12 +134,16 @@ impl GitPanel {
         }
         self.reading = true;
         let folder = self.folder.clone();
-        let status = cx.background_spawn(async move { git::status(&folder) });
+        let status = cx.background_spawn(async move {
+            let real_folder = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+            (git::status(&folder), real_folder)
+        });
         cx.spawn(async move |this, cx| {
-            let status = status.await;
+            let (status, real_folder) = status.await;
             // The panel is gone when its project was removed.
             let _ = this.update(cx, |this, cx| {
                 this.reading = false;
+                this.real_folder = real_folder;
                 this.loaded = match status {
                     Ok(Some(status)) => Loaded::Status(status),
                     Ok(None) => Loaded::NotRepository,
@@ -141,6 +163,43 @@ impl GitPanel {
             Loaded::Status(status) => Some(status),
             Loaded::Loading | Loaded::NotRepository | Loaded::Failed(_) => None,
         }
+    }
+
+    /// The branch or commit, once the folder is known to be in a repository.
+    pub fn head(&self) -> Option<&str> {
+        self.status().map(|status| status.head.as_str())
+    }
+
+    /// Why there is no [`Self::head`], in a few words.
+    pub fn problem(&self) -> SharedString {
+        match &self.loaded {
+            Loaded::Loading => "Reading…".into(),
+            Loaded::NotRepository => "No repository".into(),
+            Loaded::Failed(error) => error.clone(),
+            Loaded::Status(_) => SharedString::default(),
+        }
+    }
+
+    /// How many files have changes, staged or not.
+    pub fn changed_files(&self) -> usize {
+        let changes = self.changes(true).iter().chain(self.changes(false));
+        changes
+            .map(|change| &change.path)
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    /// The changed files below the folder. One that is both staged and changed
+    /// again comes last with its newer change.
+    pub fn changed_paths(&self) -> impl Iterator<Item = (PathBuf, ChangeKind)> {
+        let root = self.status().map(|status| status.root.as_path());
+        let changes = self.changes(true).iter().chain(self.changes(false));
+        changes.filter_map(move |change| {
+            let path = root?.join(&change.path);
+            // The repository can be larger than the folder.
+            let inside = path.strip_prefix(&self.real_folder).ok()?;
+            Some((self.folder.join(inside), change.kind))
+        })
     }
 
     fn changes(&self, staged: bool) -> &[Change] {
@@ -312,14 +371,7 @@ impl GitPanel {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
-        let (letter, color, kind) = match change.kind {
-            ChangeKind::Modified => ("M", theme.warning, "Modified"),
-            ChangeKind::Added => ("A", theme.success, "Added"),
-            ChangeKind::Deleted => ("D", theme.danger, "Deleted"),
-            ChangeKind::Renamed => ("R", theme.info, "Renamed"),
-            ChangeKind::Untracked => ("U", theme.success, "Untracked"),
-            ChangeKind::Conflicted => ("!", theme.danger, "Conflicted"),
-        };
+        let (letter, color, kind) = change_mark(change.kind, cx);
         let part = |part: Option<&std::ffi::OsStr>| {
             part.unwrap_or_default().to_string_lossy().into_owned()
         };

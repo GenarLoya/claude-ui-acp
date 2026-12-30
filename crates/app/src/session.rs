@@ -288,7 +288,8 @@ impl Session {
         cx.notify();
     }
 
-    fn is_running(&self) -> bool {
+    /// Whether a turn runs, also while it waits for the user or its subagents.
+    pub fn is_running(&self) -> bool {
         matches!(
             self.chat.state(),
             SessionState::Working | SessionState::NeedsYou
@@ -308,6 +309,7 @@ impl Session {
         self.send(Command::Answer { id, option });
     }
 
+    /// Ends the running turn, and its subagents with it.
     pub fn stop(&self) {
         self.send(Command::Cancel);
     }

@@ -428,9 +428,11 @@ impl Workspace {
             let menu = folders.iter().fold(menu, |menu, folder| {
                 let (this, owner, folder) = (this.clone(), owner.clone(), folder.clone());
                 let label = format!("Remove {}", folder.display());
-                menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
                     // The window is closing if this fails.
-                    let _ = this.update(cx, |this, cx| this.remove_folder(&owner, &folder, cx));
+                    let _ = this.update(cx, |this, cx| {
+                        this.remove_folder(&owner, &folder, window, cx);
+                    });
                 }))
             });
             menu.item(

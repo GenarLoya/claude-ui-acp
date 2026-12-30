@@ -17,6 +17,7 @@ use nucleo_matcher::{
     pattern::{CaseMatching, Normalization, Pattern},
 };
 
+use super::path_row::path_row;
 use crate::adapters::files::project_files;
 
 const MAX_MATCHES: usize = 12;
@@ -108,6 +109,8 @@ impl Render for QuickOpen {
             Some(_) if self.matches.is_empty() => Some("No file matches"),
             Some(_) => None,
         };
+        let root = self.folder.file_name().unwrap_or_default();
+        let root = root.to_string_lossy();
         v_flex()
             .debug_selector(|| "quick-open".into())
             .occlude()
@@ -150,10 +153,9 @@ impl Render for QuickOpen {
                     .debug_selector(move || format!("match-{index}"))
                     .px_2()
                     .py_1()
-                    .truncate()
                     .cursor_pointer()
                     .when(index == self.selected, |row| row.bg(cx.theme().accent))
-                    .child(path.clone())
+                    .child(path_row(path, &root, false, cx))
                     // Before the input loses the focus, which closes the list.
                     .on_mouse_down(
                         gpui::MouseButton::Left,

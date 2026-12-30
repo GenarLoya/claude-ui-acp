@@ -322,6 +322,10 @@ pub enum Tab {
     /// The changes of one file in the working tree, or the staged ones.
     Diff {
         project: PathBuf,
+        /// The other folder of the project whose repository has the file;
+        /// `None` is the project's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repository: Option<PathBuf>,
         path: PathBuf,
         staged: bool,
     },
