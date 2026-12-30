@@ -77,10 +77,10 @@ icons = [
 
 [package.metadata.packager.deb]
 section = "devel"
-depends = ["git", "libc6", "libgcc-s1", "libvulkan1", "libxcb1", "libxkbcommon0", "libxkbcommon-x11-0"]
+depends = ["git", "libc6", "libfontconfig1", "libgcc-s1", "libvulkan1", "libxcb1", "libxkbcommon0", "libxkbcommon-x11-0"]
 
 [package.metadata.packager.pacman]
-depends = ["git", "gcc-libs", "libxcb", "libxkbcommon", "libxkbcommon-x11", "vulkan-icd-loader"]
+depends = ["git", "fontconfig", "gcc-libs", "libxcb", "libxkbcommon", "libxkbcommon-x11", "vulkan-icd-loader"]
 
 [package.metadata.packager.nsis]
 installer-icon = "assets/icon/claude-ui.ico"
