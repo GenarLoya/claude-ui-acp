@@ -64,6 +64,16 @@ jobs:
       - name: Install cargo-packager
         run: cargo install cargo-packager --version "$PACKAGER_VERSION" --locked
       - run: cargo build --release --locked -p claude-ui
+      - name: Get the launcher of the AppImage
+        if: runner.os == 'Linux'
+        run: |
+          # cargo-packager 0.11.8 keeps one that is there. The one that it gets itself
+          # runs only for its owner, which appimagetool refuses.
+          tools="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$tools"
+          curl -fsSL --retry 3 -o "$tools/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          echo "f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f  $tools/AppRun-x86_64" | sha256sum --check
+          chmod 755 "$tools/AppRun-x86_64"
       - name: Build the installers
         run: cargo packager --release -p claude-ui --formats ${{ matrix.formats }} --out-dir "$PWD/dist"
       - name: Correct the Arch package
