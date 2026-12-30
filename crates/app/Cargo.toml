@@ -1,5 +1,6 @@
 [package]
 name = "claude-ui"
+description = "Desktop app for Claude Code"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -47,6 +48,40 @@ tauri-winrt-notification = "0.7"
 [target.'cfg(not(windows))'.dependencies]
 notify-rust = "4"
 
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [dev-dependencies]
 gpui = { version = "0.3", features = ["test-support"] }
 tempfile = "3"
+
+# `cargo packager --release` builds the installers. The version is the package's.
+[package.metadata.packager]
+product-name = "Claude UI"
+# The same as `APP_ID` in `notifier.rs`: Windows links the notifications by it.
+identifier = "io.github.genarloya.claude-ui"
+publisher = "GenarLoya"
+authors = ["GenarLoya"]
+homepage = "https://github.com/GenarLoya/claude-ui-acp"
+category = "DeveloperTool"
+icons = [
+    "assets/icon/claude-ui-16.png",
+    "assets/icon/claude-ui-32.png",
+    "assets/icon/claude-ui-48.png",
+    "assets/icon/claude-ui-64.png",
+    "assets/icon/claude-ui-128.png",
+    "assets/icon/claude-ui-256.png",
+    "assets/icon/claude-ui-512.png",
+    "assets/icon/claude-ui.ico",
+]
+
+[package.metadata.packager.deb]
+section = "devel"
+depends = ["git", "libc6", "libgcc-s1", "libvulkan1", "libxcb1", "libxkbcommon0", "libxkbcommon-x11-0"]
+
+[package.metadata.packager.pacman]
+depends = ["git", "gcc-libs", "libxcb", "libxkbcommon", "libxkbcommon-x11", "vulkan-icd-loader"]
+
+[package.metadata.packager.nsis]
+installer-icon = "assets/icon/claude-ui.ico"
+installer-mode = "currentUser"

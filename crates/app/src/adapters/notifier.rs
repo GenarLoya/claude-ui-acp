@@ -2,6 +2,9 @@
 
 use futures::channel::mpsc::UnboundedSender;
 
+/// Who the app is to Windows. The installer gives its shortcuts the same one.
+pub const APP_ID: &str = "io.github.genarloya.claude-ui";
+
 /// What a click on a notification opens.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
@@ -46,8 +49,13 @@ fn show(
     toast: Toast,
     clicked: impl Fn(Option<Target>) + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // The app has no identifier of its own until it has an installer.
-    tauri_winrt_notification::Toast::new(tauri_winrt_notification::Toast::POWERSHELL_APP_ID)
+    // Windows knows the app's own identifier only from its installer.
+    let app_id = if cfg!(debug_assertions) {
+        tauri_winrt_notification::Toast::POWERSHELL_APP_ID
+    } else {
+        APP_ID
+    };
+    tauri_winrt_notification::Toast::new(app_id)
         .title(&toast.title)
         .text1(&toast.body)
         .on_activated(move |_| {

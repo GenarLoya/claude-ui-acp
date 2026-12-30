@@ -1,11 +1,18 @@
+// A release has no console window on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+#[cfg(unix)]
+use std::io::IsTerminal as _;
 use std::rc::Rc;
 
 use domain::state::{AppState, StateError};
 use gpui::{AppContext as _, SharedString, TitlebarOptions};
 use gpui_component::{Root, TitleBar};
 
+#[cfg(unix)]
+use claude_ui::adapters::shell_path::shell_path;
 use claude_ui::{
-    adapters::notifier::DesktopNotifier,
+    adapters::notifier::{APP_ID, DesktopNotifier},
     appearance,
     assets::{self, Assets},
     claude::AcpClaude,
@@ -14,6 +21,14 @@ use claude_ui::{
 use futures::channel::mpsc::unbounded;
 
 fn main() {
+    // A terminal already gave the app the shell's PATH.
+    #[cfg(unix)]
+    if !std::io::stdout().is_terminal()
+        && let Some(path) = shell_path()
+    {
+        // SAFETY: no other thread of the app runs yet that reads the environment.
+        unsafe { std::env::set_var("PATH", path) };
+    }
     let path = dirs::config_dir().map(|dir| dir.join("claude-ui").join("state.json"));
     let (state, notice) = match path.as_deref().map(AppState::load) {
         Some(Ok(state)) => (state, None),
@@ -27,6 +42,7 @@ fn main() {
     gpui_platform::application()
         .with_assets(Assets)
         .run(move |cx| {
+            cx.set_app_identity(APP_ID, "Claude UI");
             gpui_component::init(cx);
             assets::use_mono_font(cx);
             assets::load_themes(cx);
@@ -45,6 +61,8 @@ fn main() {
                 title: Some("Claude UI".into()),
                 ..TitleBar::title_bar_options()
             });
+            // Linux finds the icon by the name of the desktop entry.
+            options.app_id = Some("claude-ui".into());
             let window = cx.open_window(options, |window, cx| {
                 let (clicks, clicked) = unbounded();
                 let services = Services {

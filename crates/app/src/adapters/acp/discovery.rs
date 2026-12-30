@@ -9,6 +9,12 @@ use std::{
 use agent_client_protocol::AcpAgentConfig;
 
 const PROGRAM: &str = "claude-agent-acp";
+/// npm installs programs as `.cmd` files on Windows.
+const ENDINGS: &[&str] = if cfg!(windows) {
+    &[".exe", ".cmd"]
+} else {
+    &[""]
+};
 const PACKAGE: &str = "@agentclientprotocol/claude-agent-acp";
 
 /// The configured path, else the adapter on `search_path`, else `npx`.
@@ -16,10 +22,13 @@ pub fn adapter_command(configured: Option<&Path>, search_path: Option<&OsStr>) -
     if let Some(path) = configured {
         return AcpAgentConfig::new(path);
     }
-    let program = format!("{PROGRAM}{}", env::consts::EXE_SUFFIX);
     let found = search_path.and_then(|paths| {
         env::split_paths(paths)
-            .map(|folder| folder.join(&program))
+            .flat_map(|folder| {
+                ENDINGS
+                    .iter()
+                    .map(move |it| folder.join(format!("{PROGRAM}{it}")))
+            })
             .find(|path| path.is_file())
     });
     match found {
@@ -47,9 +56,8 @@ mod tests {
     fn prefers_the_configured_path_then_the_search_path_then_npx() {
         let empty = tempfile::tempdir().unwrap();
         let folder = tempfile::tempdir().unwrap();
-        let installed = folder
-            .path()
-            .join(format!("{PROGRAM}{}", env::consts::EXE_SUFFIX));
+        let ending = ENDINGS.last().unwrap();
+        let installed = folder.path().join(format!("{PROGRAM}{ending}"));
         std::fs::write(&installed, "").unwrap();
         let paths = env::join_paths([empty.path(), folder.path()]).unwrap();
 

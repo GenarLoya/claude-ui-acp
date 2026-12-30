@@ -62,7 +62,10 @@ fn link_dir(source: &Path, target: &Path) -> io::Result<()> {
     // A junction needs no privilege, unlike a directory symlink. `mklink`
     // takes only backslashes.
     let native = |path: &Path| path.components().collect::<PathBuf>();
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let status = std::process::Command::new("cmd")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["/C", "mklink", "/J"])
         .arg(native(target))
         .arg(native(source))

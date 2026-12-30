@@ -1,0 +1,107 @@
+name: Release
+
+# A tag such as v0.0.1 publishes a release. A manual run only builds the
+# installers, which stay for some days as files of the run.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PACKAGER_VERSION: "0.11.8"
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "claude-ui").version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has version $version"
+            exit 1
+          fi
+
+  package:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest system with a runner: the program needs its glibc or a newer one.
+          - os: ubuntu-22.04
+            name: linux
+            formats: deb,appimage,pacman
+          - os: windows-2022
+            name: windows
+            formats: nsis
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the libraries of the window system
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --version "$PACKAGER_VERSION" --locked
+      - run: cargo build --release --locked -p claude-ui
+      - name: Build the installers
+        run: cargo packager --release -p claude-ui --formats ${{ matrix.formats }} --out-dir "$PWD/dist"
+      - name: Correct the Arch package
+        if: runner.os == 'Linux'
+        run: |
+          # cargo-packager 0.11.8 copies all of srcdir, where makepkg also puts the archive.
+          sed -i 's|"${srcdir}"/\*|"${srcdir}"/usr|' dist/PKGBUILD
+          grep -F '"${srcdir}"/usr' dist/PKGBUILD
+          # The program has no debug symbols left to split off.
+          sed -i 's|^options=.*|options=(!lto !strip !debug)|' dist/PKGBUILD
+      - name: Keep only the installers
+        run: |
+          mkdir upload
+          find dist -maxdepth 1 -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*.tar.gz' -o -name PKGBUILD -o -name '*.exe' \) -exec cp {} upload/ \;
+          ls -l upload
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: upload/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes -- *

@@ -17,6 +17,24 @@ cargo test -p claude-ui     # UI and adapter tests, without opening windows or u
 cargo test -p claude-ui --test acp_adapter -- --ignored   # two short turns with the real adapter
 ```
 
+## Install
+
+Each [release](https://github.com/GenarLoya/claude-ui-acp/releases) has the installers. The app also needs `git`, Node.js and Claude Code, as above.
+
+- **Arch Linux**: put `PKGBUILD` and the `.tar.gz` in one folder, and run `makepkg -si` there.
+- **Debian and Ubuntu**: `sudo apt install ./claude-ui_<version>_amd64.deb`
+- **Other Linux**: make the `.AppImage` executable and run it.
+- **Windows**: run the `-setup.exe`. It is not signed, so SmartScreen asks first: choose "More info" and then "Run anyway".
+
+## Make a release
+
+1. Set `version` in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, and commit both.
+2. Push a tag with that version: `git tag v0.0.1 && git push origin v0.0.1`.
+
+The Release workflow then builds the installers and publishes them. Run by hand, it only builds them. To build them locally, install `cargo-packager` and run `cargo build --release -p claude-ui && cargo packager --release -p claude-ui --formats deb,pacman`.
+
+The icon is the picture of a bot named "Claude UI": `cargo run -p domain --example app_icon`.
+
 ## Locked versions
 
 `gpui-component` pins an exact `gpui` version, so upgrade them together.
