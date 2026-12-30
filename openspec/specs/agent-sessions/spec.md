@@ -70,6 +70,25 @@ The user SHALL be able to send prompts, mention files with `@`, queue messages w
 - **WHEN** the user presses Escape while the input suggests files or commands
 - **THEN** only the suggestions close, and the turn goes on
 
+### Requirement: Sent messages in the input
+Up and Down in the message input SHALL go through the messages that the user sent in the session, with their images, when the cursor has no line to move to in that direction. A session that was resumed SHALL offer its earlier messages too.
+
+#### Scenario: Older message
+- **WHEN** the user presses Up on the first line of the input
+- **THEN** the input shows the message sent before, with the cursor at its end
+
+#### Scenario: Back to the draft
+- **WHEN** the user presses Down past the newest sent message
+- **THEN** the input shows what it had before the user looked through the messages
+
+#### Scenario: Changed message
+- **WHEN** the user changes a sent message in the input
+- **THEN** it becomes the draft, and the sent message in the chat stays as it was
+
+#### Scenario: Open suggestions
+- **WHEN** the input suggests files or commands
+- **THEN** Up and Down move through the suggestions
+
 ### Requirement: File suggestions
 While the user types `@` and part of a path, the message input SHALL suggest matching files and folders. Each suggestion SHALL show its name and a chip with the name of the folder that holds it.
 

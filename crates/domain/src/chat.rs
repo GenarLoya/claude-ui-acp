@@ -298,6 +298,26 @@ impl Chat {
         &self.queued
     }
 
+    /// The messages of the user, oldest first, with those that still wait. One
+    /// sent several times in a row counts once.
+    pub fn sent(&self) -> Vec<Message> {
+        let entries = self.entries.iter().filter_map(|entry| match entry {
+            Entry::User(message) => Some(message),
+            _ => None,
+        });
+        let queued = self.queued.iter().map(|queued| &queued.message);
+        let mut sent: Vec<Message> = Vec::new();
+        for message in entries.chain(queued).chain(&self.waiting) {
+            let empty = message.text.trim().is_empty() && message.images.is_empty();
+            let again = (sent.last())
+                .is_some_and(|last| last.text == message.text && last.images == message.images);
+            if !empty && !again {
+                sent.push(message.clone());
+            }
+        }
+        sent
+    }
+
     pub fn waiting(&self) -> &[Message] {
         &self.waiting
     }

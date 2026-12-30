@@ -63,11 +63,13 @@ pub struct InputBar {
     /// The commands that `list` was made from.
     commands: Vec<SlashCommand>,
     /// The images that go with the message, by their number in the text.
-    images: Vec<(usize, Image, Arc<gpui::Image>)>,
+    images: Images,
     /// Why something was not attached.
     problem: Option<SharedString>,
     /// Where the mention or command starts whose list the user closed with Escape.
     dismissed: Option<usize>,
+    /// The sent message that the input shows, while the user looks through them.
+    recalled: Option<Recalled>,
     /// Whether the messages that wait show, or only their header.
     queue_open: bool,
     /// The branches of the session's folder; `None` outside a repository.
@@ -76,6 +78,18 @@ pub struct InputBar {
     /// The folder's path was copied a moment ago.
     folder_copied: bool,
     _subscriptions: [Subscription; 3],
+}
+
+/// The images of a message, by their number in its text.
+type Images = Vec<(usize, Image, Arc<gpui::Image>)>;
+
+struct Recalled {
+    /// The sent messages when the user started to look through them.
+    messages: Vec<Message>,
+    /// The one in the input.
+    index: usize,
+    /// What the input had before.
+    draft: (String, Images),
 }
 
 /// The open list of files or commands.
@@ -205,6 +219,7 @@ impl InputBar {
             images: Vec::new(),
             problem: None,
             dismissed: None,
+            recalled: None,
             queue_open: true,
             branches: None,
             load_branches: None,
@@ -299,6 +314,7 @@ impl InputBar {
         self.text
             .update(cx, |text, cx| text.set_value("", window, cx));
         self.list = None;
+        self.recalled = None;
         self.problem = None;
         cx.notify();
     }
@@ -966,18 +982,95 @@ impl InputBar {
         else {
             return;
         };
-        self.text
-            .update(cx, |text, cx| text.set_value(message.text, window, cx));
-        self.images = message
-            .images
-            .into_iter()
-            .enumerate()
+        self.recalled = None;
+        self.put_message(message, window, cx);
+    }
+
+    fn put_message(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
+        let images = (message.images.into_iter().enumerate())
             .map(|(index, image)| {
                 let shown = picture(&image);
                 (index + 1, image, shown)
             })
             .collect();
+        self.put_text(message.text, images, window, cx);
+    }
+
+    /// Replaces what the input has, with the cursor at the end.
+    fn put_text(
+        &mut self,
+        text: String,
+        images: Images,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let end = text.len();
+        // No list opens for a command or mention at the end: it would take the keys.
+        self.dismissed = command::at_cursor(&text, end)
+            .or_else(|| mention::at_cursor(&text, end))
+            .map(|(range, _)| range.start);
+        self.list = None;
+        self.images = images;
+        self.text.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+            input.set_selections(vec![(end..end, false)], cx);
+        });
         cx.notify();
+    }
+
+    /// Shows an older or newer sent message if the key that is being handled
+    /// does not move the cursor, so on the first or last line, also a wrapped one.
+    fn recall_at_edge(&self, older: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let place = |this: &Self, cx: &Context<Self>| {
+            let input = this.text.read(cx);
+            (input.value(), input.selections())
+        };
+        let before = place(self, cx);
+        cx.defer_in(window, move |this, window, cx| {
+            if place(this, cx) == before {
+                this.recall(older, window, cx);
+            }
+        });
+    }
+
+    fn recall(&mut self, older: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.text.read(cx).value();
+        // A changed message is a new draft.
+        let recalled = self.recalled.take().filter(|recalled| {
+            let message = &recalled.messages[recalled.index];
+            let images = self.images.iter().map(|(_, image, _)| image);
+            message.text == *value && images.eq(&message.images)
+        });
+        let recalled = match (recalled, older) {
+            (Some(recalled), true) => Recalled {
+                index: recalled.index.saturating_sub(1),
+                ..recalled
+            },
+            (Some(recalled), false) if recalled.index + 1 < recalled.messages.len() => Recalled {
+                index: recalled.index + 1,
+                ..recalled
+            },
+            (Some(recalled), false) => {
+                let (text, images) = recalled.draft;
+                return self.put_text(text, images, window, cx);
+            }
+            (None, true) => {
+                let messages = self.session.read(cx).chat().sent();
+                let Some(index) = messages.len().checked_sub(1) else {
+                    return;
+                };
+                let draft = (value.to_string(), self.images.clone());
+                Recalled {
+                    messages,
+                    index,
+                    draft,
+                }
+            }
+            (None, false) => return,
+        };
+        let message = recalled.messages[recalled.index].clone();
+        self.recalled = Some(recalled);
+        self.put_message(message, window, cx);
     }
 
     fn render_context(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
@@ -1104,14 +1197,18 @@ impl Render for InputBar {
             .rounded(px(CARD_RADIUS))
             .bg(theme.background)
             // While the list of files is open, it gets these keys before the text.
-            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
                 if this.select(false, cx) {
                     cx.stop_propagation();
+                } else {
+                    this.recall_at_edge(true, window, cx);
                 }
             }))
-            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
                 if this.select(true, cx) {
                     cx.stop_propagation();
+                } else {
+                    this.recall_at_edge(false, window, cx);
                 }
             }))
             .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
@@ -1586,6 +1683,82 @@ mod tests {
 
         harness.send(Event::Chat(Update::TurnEnded(TurnEnd::Cancelled)), cx);
         assert!(cx.debug_bounds("stop").is_none());
+    }
+
+    // On macOS these keys first move to the start or end of the text.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn up_and_down_go_through_the_sent_messages(cx: &mut TestAppContext) {
+        let (mut harness, cx) = open(cx);
+        cx.simulate_input("draft");
+        harness.keys("up", cx);
+        assert_eq!(harness.text(cx), "draft", "nothing was sent");
+
+        let wrapped = "many words ".repeat(30).trim().to_owned();
+        let picture = Message {
+            images: vec![Image::new(GIF.to_vec()).unwrap()],
+            ..Message::from("look".to_owned())
+        };
+        for message in [
+            "/first".to_owned().into(),
+            "one\ntwo".to_owned().into(),
+            picture,
+            wrapped.clone().into(),
+            wrapped.clone().into(),
+        ] {
+            harness.send(Event::Chat(Update::PromptSent(message)), cx);
+        }
+        harness.send(Event::Chat(Update::TurnEnded(TurnEnd::Done)), cx);
+
+        harness.keys("up", cx);
+        assert_eq!(harness.text(cx), wrapped);
+        harness.keys("up", cx);
+        assert_eq!(harness.text(cx), wrapped, "it moves in the wrapped text");
+        for _ in 0..12 {
+            if harness.text(cx) == wrapped {
+                harness.keys("up", cx);
+            }
+        }
+        assert_eq!(harness.text(cx), "look");
+        let images =
+            |cx: &mut VisualTestContext| (harness.bar).read_with(cx, |bar, _| bar.images.len());
+        assert_eq!(images(cx), 1);
+        harness.keys("up", cx);
+        assert_eq!((harness.text(cx).as_str(), images(cx)), ("one\ntwo", 0));
+        harness.keys("up", cx);
+        assert_eq!(harness.text(cx), "one\ntwo", "its first line");
+        harness.keys("up", cx);
+        assert_eq!(harness.text(cx), "/first");
+        assert!(cx.debug_bounds("commands").is_none());
+        harness.keys("up", cx);
+        assert_eq!(harness.text(cx), "/first", "the oldest");
+
+        // Down goes back to the draft.
+        harness.keys("down", cx);
+        harness.keys("down", cx);
+        harness.keys("down", cx);
+        assert_eq!(harness.text(cx), wrapped);
+        harness.keys("down", cx);
+        assert_eq!(harness.text(cx), "draft");
+        harness.keys("down", cx);
+        assert_eq!(harness.text(cx), "draft");
+
+        // A changed message is a draft of its own.
+        for _ in 0..20 {
+            if harness.text(cx) != "one\ntwo" {
+                harness.keys("up", cx);
+            }
+        }
+        cx.simulate_input("!");
+        harness.keys("down", cx);
+        assert_eq!(harness.text(cx), "one\ntwo!");
+        harness.keys("up", cx);
+        harness.keys("up", cx);
+        assert_eq!(harness.text(cx), wrapped);
+        harness.keys("down", cx);
+        assert_eq!(harness.text(cx), "one\ntwo!");
+        harness.keys("enter", cx);
+        assert_eq!(harness.command(), Some(Command::Prompt("one\ntwo!".into())));
     }
 
     #[gpui::test]
