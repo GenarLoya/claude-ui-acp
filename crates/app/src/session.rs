@@ -97,7 +97,8 @@ impl Session {
         session
     }
 
-    pub(crate) fn new(
+    /// A session that talks over these channels in place of an adapter process.
+    pub fn new(
         cwd: PathBuf,
         folders: Vec<PathBuf>,
         commands: UnboundedSender<Command>,
@@ -346,6 +347,8 @@ impl Session {
                 cx.notify();
             }
             Event::Opened { session_id } => {
+                // The commands of a loaded past ran in another process.
+                self.end_commands(false, cx);
                 self.id = Some(session_id.clone());
                 self.phase = Phase::Open;
                 cx.emit(SessionEvent::Opened { id: session_id });
@@ -390,9 +393,18 @@ impl Session {
     }
 
     fn break_off(&mut self, phase: Phase, cx: &mut Context<Self>) {
+        self.end_commands(true, cx);
         self.phase = phase;
         cx.emit(SessionEvent::Broken);
         cx.notify();
+    }
+
+    /// The commands in the background are gone with the process that ran them.
+    fn end_commands(&mut self, stopped: bool, cx: &mut Context<Self>) {
+        let runs = |entry: &Entry| matches!(entry, Entry::Tool(it) if it.runs_in_background());
+        if self.chat.entries().iter().any(runs) {
+            self.apply(Update::CommandsEnded { stopped }, cx);
+        }
     }
 
     fn apply(&mut self, update: Update, cx: &mut Context<Self>) {

@@ -71,6 +71,7 @@ gpui_kit_assets::icon_assets!(
         PanelRight,
         Paperclip,
         Pencil,
+        Reply,
         Shield,
         Sparkles,
         SquareTerminal,

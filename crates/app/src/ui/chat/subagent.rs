@@ -1,6 +1,11 @@
 //! A subagent: its card in the chat, and the panel with what it did and said.
+//! The panel also shows a command in the background, and the calls of a
+//! subagent fold as those of the chat do.
 
-use std::time::{Duration, Instant};
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use domain::chat::{Entry, ToolCall, ToolKind, ToolStatus};
 use gpui::{
@@ -15,7 +20,8 @@ use gpui_component::{
 };
 
 use super::{
-    ChatView, THREAD_WIDTH, duration, first_line, pulse, running_icon, status_icon, tool_icon,
+    ChatView, THREAD_WIDTH, duration, first_line, pulse, running_icon, status_icon, surface,
+    tool_icon,
 };
 
 /// The calls of a subagent that come one after another.
@@ -29,18 +35,27 @@ const DRAWER_HEIGHT: f32 = 0.8;
 const DRAWER_MILLIS: u64 = 250;
 
 impl ChatView {
-    /// Shows what the subagent launched by the call `id` does, or closes it.
+    /// Shows what the subagent or the command launched by the call `id` does, or
+    /// closes it.
     pub(super) fn show_subagent(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.subagent = id;
         self.prompt_open = false;
+        // A row makes its output and its bodies only while they show.
+        let entries = self.session.read(cx).chat().entries();
+        let shown = (entries.iter()).position(
+            |entry| matches!(entry, Entry::Tool(it) if Some(&it.id) == self.subagent.as_ref()),
+        );
+        if let Some(index) = shown {
+            self.sync(index..index + 1, cx);
+        }
         cx.notify();
     }
 
-    /// The call as it shows: one whose subagent runs in the background runs
-    /// until its turn ends, although its call is done.
+    /// The call as it shows: one whose subagent or command runs in the background
+    /// runs until that ends, although the call is done.
     pub(super) fn shown_subagent(&self, index: usize, tool: &ToolCall, cx: &gpui::App) -> ToolCall {
         let mut tool = tool.clone();
-        if self.session.read(cx).chat().subagent_runs(index) {
+        if tool.runs_in_background() || self.session.read(cx).chat().subagent_runs(index) {
             tool.status = ToolStatus::Running;
         }
         tool
@@ -49,6 +64,7 @@ impl ChatView {
     /// "Working · 1m 22s", "Done · 4m 2s" or "Failed".
     fn subagent_state(&self, index: usize, tool: &ToolCall) -> String {
         let state = match tool.status {
+            ToolStatus::Pending | ToolStatus::Running if tool.subagent.is_none() => "Running",
             ToolStatus::Pending | ToolStatus::Running => "Working",
             ToolStatus::Done => "Done",
             ToolStatus::Failed => "Failed",
@@ -105,18 +121,25 @@ impl ChatView {
             .child(tool.title.clone());
         let muted = cx.theme().muted_foreground;
         let id = tool.id.clone();
-        v_flex()
+        surface::card(cx)
             .id(("subagent", index))
             .debug_selector(move || format!("subagent-{index}"))
+            .px_3()
+            .py_2()
             .gap_1()
             .text_sm()
             .cursor_pointer()
+            .hover(|card| card.bg(cx.theme().accent.opacity(0.6)))
             .child(
                 h_flex()
                     .items_start()
                     .gap_2()
                     .min_w_0()
-                    .child(first_line(status_icon(tool.status, cx)))
+                    .child(first_line(
+                        Icon::new(gpui_kit_assets::IconName::Bot)
+                            .xsmall()
+                            .text_color(muted),
+                    ))
                     .child(match tool.status.is_finished() {
                         true => title.into_any_element(),
                         false => pulse(("pulse", index), title).into_any_element(),
@@ -133,17 +156,14 @@ impl ChatView {
                             .text_xs()
                             .text_color(muted)
                             .child(time.format("%-I:%M %p").to_string())
-                    })),
+                    }))
+                    .child(first_line(surface::status_badge(tool.status, cx))),
             )
             .child(
                 v_flex()
-                    .ml_6()
-                    .px_3()
-                    .py_2()
+                    // Under the title, past the icon.
+                    .pl(px(22.))
                     .gap_1()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().secondary)
-                    .hover(|card| card.bg(cx.theme().secondary_hover))
                     .child(
                         div()
                             .font_family(cx.theme().mono_font_family.clone())
@@ -157,14 +177,18 @@ impl ChatView {
             }))
     }
 
-    /// "N running" over the input, which lists the running subagents to open one.
+    /// "N running" over the input, which lists the running subagents and the
+    /// commands in the background to open one.
     pub(super) fn render_running(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let chat = self.session.read(cx).chat();
-        let running: Vec<(String, gpui::SharedString)> = (chat.entries().iter())
+        let running: Vec<(String, SharedString, &str)> = (chat.entries().iter())
             .enumerate()
             .filter_map(|(index, entry)| match entry {
                 Entry::Tool(tool) if chat.subagent_runs(index) => {
-                    Some((tool.id.clone(), tool.title.clone().into()))
+                    Some((tool.id.clone(), tool.title.clone().into(), "subagent"))
+                }
+                Entry::Tool(tool) if tool.runs_in_background() => {
+                    Some((tool.id.clone(), tool.title.clone().into(), "command"))
                 }
                 _ => None,
             })
@@ -186,24 +210,33 @@ impl ChatView {
                 .rounded(cx.theme().radius)
                 .bg(cx.theme().popover)
                 .shadow_md()
-                .children(running.iter().enumerate().map(|(position, (id, title))| {
-                    let id = id.clone();
-                    h_flex()
-                        .id(("running-subagent", position))
-                        .debug_selector(move || format!("running-subagent-{position}"))
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .rounded(cx.theme().radius)
-                        .cursor_pointer()
-                        .hover(|row| row.bg(cx.theme().secondary_hover))
-                        .child(running_icon(cx))
-                        .child(div().min_w_0().truncate().child(title.clone()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.running_open = false;
-                            this.show_subagent(Some(id.clone()), cx);
-                        }))
-                }))
+                .children(
+                    running
+                        .iter()
+                        .enumerate()
+                        .map(|(position, (id, title, kind))| {
+                            let (id, kind) = (id.clone(), *kind);
+                            let icon = match kind {
+                                "command" => gpui_kit_assets::IconName::SquareTerminal,
+                                _ => gpui_kit_assets::IconName::Bot,
+                            };
+                            h_flex()
+                                .id(("running-subagent", position))
+                                .debug_selector(move || format!("running-{kind}-{position}"))
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded(cx.theme().radius)
+                                .cursor_pointer()
+                                .hover(|row| row.bg(cx.theme().secondary_hover))
+                                .child(Icon::new(icon).xsmall().text_color(muted))
+                                .child(div().min_w_0().truncate().child(title.clone()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.running_open = false;
+                                    this.show_subagent(Some(id.clone()), cx);
+                                }))
+                        }),
+                )
         });
         let count = running.len();
         Some(
@@ -245,7 +278,8 @@ impl ChatView {
         )
     }
 
-    /// The sheet under the chat with what the subagent did and said.
+    /// The sheet under the chat with what the subagent did and said, or with what
+    /// the command prints.
     pub(super) fn render_subagent_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let id = self.subagent.as_deref()?;
         let chat = self.session.read(cx).chat();
@@ -342,6 +376,26 @@ impl ChatView {
                     ),
                 )
         });
+        let command = tool.subagent.is_none().then(|| {
+            let row = &self.rows[index];
+            v_flex()
+                .gap_3()
+                .text_sm()
+                // The header cuts a long command short.
+                .child(
+                    surface::inset(cx)
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(tool.title.clone()),
+                )
+                .child(match row.output.is_empty() {
+                    true => div()
+                        .debug_selector(|| "no-output".into())
+                        .text_color(muted)
+                        .child("No output")
+                        .into_any_element(),
+                    false => self.render_output(index, tool, row, cx).into_any_element(),
+                })
+        });
         let parts = parts(chat.subagent_entries(id), chat.entries());
         let said = parts.iter().any(|part| matches!(part, Part::Text(_)));
         let thread =
@@ -352,6 +406,7 @@ impl ChatView {
                 .p_3()
                 .gap_3()
                 .children(prompt)
+                .children(command)
                 .children(parts.into_iter().map(|part| {
                     match part {
                         Part::Tools(calls) => self.render_calls(calls, cx),
@@ -380,7 +435,10 @@ impl ChatView {
                             .text_sm()
                             .text_color(muted)
                             .child(running_icon(cx))
-                            .child("Working…"),
+                            .child(match tool.subagent.is_some() {
+                                true => "Working…",
+                                false => "Running…",
+                            }),
                     )
                 });
         let drawer = v_flex()
@@ -453,6 +511,66 @@ impl ChatView {
                 .child(drawer)
                 .into_any_element(),
         )
+    }
+
+    /// The line that stands for a group of calls in the chat, which shows and
+    /// folds them.
+    pub(super) fn render_group(
+        &self,
+        group: Range<usize>,
+        open: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let entries = self.session.read(cx).chat().entries();
+        let tools: Vec<&ToolCall> = (entries[group.clone()].iter())
+            .filter_map(|entry| match entry {
+                Entry::Tool(tool) if tool.parent.is_none() => Some(tool),
+                _ => None,
+            })
+            .collect();
+        let theme = cx.theme();
+        let first = group.start;
+        let failed = (tools.iter())
+            .filter(|tool| tool.status == ToolStatus::Failed)
+            .count();
+        let background = (tools.iter())
+            .filter(|tool| tool.runs_in_background())
+            .count();
+        let icon = match open {
+            true => IconName::ChevronDown,
+            false => IconName::ChevronRight,
+        };
+        surface::card(cx)
+            .id(("group", first))
+            .debug_selector(move || format!("group-{first}"))
+            .px_3()
+            .py_2()
+            .text_sm()
+            .cursor_pointer()
+            .hover(|line| line.bg(theme.accent.opacity(0.6)))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .text_color(theme.muted_foreground)
+                    .child(Icon::new(gpui_kit_assets::IconName::Wrench).xsmall())
+                    .child(div().flex_1().min_w_0().truncate().child(summary(&tools)))
+                    .when(background > 0, |line| {
+                        let label = format!("{background} in background");
+                        line.child(surface::badge(label, theme.info, true, cx))
+                    })
+                    .when(failed > 0, |line| {
+                        let label = format!("{failed} failed");
+                        line.child(surface::badge(label, theme.danger, false, cx))
+                    })
+                    .child(Icon::new(icon).xsmall()),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.open_calls.remove(&first) {
+                    this.open_calls.insert(first);
+                }
+                this.sync(group.clone(), cx);
+            }))
+            .into_any_element()
     }
 
     /// One line for calls that come one after another, which opens to list them.
@@ -628,6 +746,7 @@ mod tests {
             subagent: None,
             prompt: None,
             background: false,
+            exited: false,
             parent: None,
         };
         let calls = [

@@ -220,14 +220,18 @@ impl Render for Question {
         let (skip_id, send_id) = (format!("skip-{id}"), format!("send-form-{id}"));
         v_flex()
             .debug_selector(move || format!("form-{id}"))
-            .px_3()
-            .py_2()
+            .p_4()
             .gap_3()
             .text_sm()
+            .bg(cx.theme().popover)
             .border_1()
             .border_color(cx.theme().warning)
-            .rounded(cx.theme().radius)
-            .child(self.form.message.clone())
+            .rounded(cx.theme().radius_lg)
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(self.form.message.clone()),
+            )
             .children(
                 self.form
                     .fields
@@ -246,11 +250,17 @@ impl Render for Question {
                                 .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
                         ),
                     )
-                    .child(div().debug_selector(move || skip_id).child(
-                        Button::new("skip-form").small().label("Skip").on_click(
-                            cx.listener(|this, _, _, cx| this.answer(FormAnswer::Skipped, cx)),
+                    .child(
+                        div().debug_selector(move || skip_id).child(
+                            Button::new("skip-form")
+                                .small()
+                                .outline()
+                                .label("Skip")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.answer(FormAnswer::Skipped, cx)
+                                })),
                         ),
-                    )),
+                    ),
             )
     }
 }

@@ -2,6 +2,7 @@
 
 mod parts;
 mod subagent;
+mod surface;
 
 use std::{
     collections::HashSet,
@@ -22,9 +23,9 @@ use domain::{
 };
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClipboardItem, Context, Entity,
-    EventEmitter, ExternalPaths, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _,
-    Subscription, UniformListScrollHandle, Window, bounce, div, ease_in_out, img,
+    EventEmitter, ExternalPaths, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
+    StyledImage as _, Subscription, UniformListScrollHandle, Window, bounce, div, ease_in_out, img,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
@@ -95,11 +96,16 @@ enum Body {
         state: Entity<DiffState>,
         lines: usize,
         hunks: usize,
+        added: usize,
+        removed: usize,
     },
 }
 
 /// The widest that the messages and the input get.
 const THREAD_WIDTH: f32 = 820.;
+
+/// The widest part of the thread that a message of the user takes.
+const BUBBLE_WIDTH: f32 = 0.82;
 
 const AVATAR_SIZE: f32 = 28.;
 /// The room for the avatars at each side of the messages.
@@ -115,13 +121,13 @@ pub struct ChatView {
     input: Entity<InputBar>,
     /// What to run in a terminal to log in.
     login_command: SharedString,
-    /// The call whose subagent shows in the panel.
+    /// The call whose subagent or command shows in the panel.
     subagent: Option<String>,
     /// Whether the panel shows all of the subagent's prompt.
     prompt_open: bool,
-    /// Whether the list of running subagents shows.
+    /// Whether the list of running subagents and commands shows.
     running_open: bool,
-    /// The first calls of the runs of a subagent's calls that the user opened.
+    /// The first calls of the groups of calls that the user opened.
     open_calls: HashSet<usize>,
     /// The message just copied, marked for a moment.
     copied: Option<usize>,
@@ -205,6 +211,8 @@ impl ChatView {
         }
         // A subagent's calls show in the card of the call that launched it.
         let chat = self.session.read(cx).chat();
+        // A call that is done can join the ones before it in a group.
+        let start = chat.calls_start(range.start);
         let parents: Vec<_> = range
             .clone()
             .flat_map(|index| ancestors(chat, index))
@@ -215,8 +223,8 @@ impl ChatView {
             for parent in parents {
                 scroller.remeasure_items(parent..parent + 1, cx);
             }
-            if range.start < known {
-                scroller.remeasure_items(range.start..range.end.min(known), cx);
+            if start < known {
+                scroller.remeasure_items(start..range.end.min(known), cx);
             }
             if added > 0 {
                 scroller.append(added, cx);
@@ -231,6 +239,8 @@ impl ChatView {
         let Some(entry) = session.read(cx).chat().entries().get(index).cloned() else {
             return;
         };
+        let in_panel =
+            matches!(&entry, Entry::Tool(tool) if self.subagent.as_ref() == Some(&tool.id));
         let row = &mut self.rows[index];
         match entry {
             Entry::Agent(message) | Entry::Thought(message) | Entry::Subagent { message, .. } => {
@@ -239,7 +249,7 @@ impl ChatView {
                     None => row.text = Some(markdown(&message.text, cx)),
                 }
             }
-            Entry::Tool(tool) if row.is_open(&tool) => {
+            Entry::Tool(tool) if in_panel || row.is_open(&tool) => {
                 if row.content != tool.content {
                     row.bodies = tool.content.iter().map(|it| body(it, cx)).collect();
                     row.content = tool.content;
@@ -367,8 +377,14 @@ impl ChatView {
     ) -> impl IntoElement {
         let (copied, quoted) = (text.to_owned(), text.to_owned());
         let done = self.copied == Some(index);
+        let last = index + 1 == self.session.read(cx).chat().entries().len();
         h_flex()
             .mt_1()
+            // Quiet until the pointer is on the message, but for the last one.
+            .when(!last && !done, |row| {
+                row.opacity(0.)
+                    .group_hover(message_group(index), |row| row.opacity(1.))
+            })
             .gap_0p5()
             .when(mine, |row| row.justify_end())
             .text_color(cx.theme().muted_foreground)
@@ -482,7 +498,6 @@ impl ChatView {
             .gap_2()
             .min_w_0()
             .text_sm()
-            .child(content)
             .when_some(open, |header, open| {
                 let icon = if open {
                     IconName::ChevronDown
@@ -498,6 +513,7 @@ impl ChatView {
                     ))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, !open, cx)))
             })
+            .child(content)
     }
 
     /// Makes the inputs of a form the first time it shows.
@@ -577,10 +593,20 @@ impl ChatView {
         {
             return div().into_any_element();
         }
+        let group = self.session.read(cx).chat().call_group(index);
+        let group_open = (group.as_ref()).is_none_or(|it| self.open_calls.contains(&it.start));
+        let group_line = (group.as_ref())
+            .filter(|group| group.start == index)
+            .map(|group| self.render_group(group.clone(), group_open, cx));
+        let starts_group = group_line.is_some();
+        if !group_open && !starts_group {
+            return div().into_any_element();
+        }
         let work = self.session.read(cx).chat().work(index);
         let muted = cx.theme().muted_foreground;
         let avatar = self.render_avatar(index, entry, cx);
         let content = match entry {
+            _ if !group_open => div().into_any_element(),
             Entry::User(message) => v_flex()
                 .child(self.render_user(index, row, cx))
                 .child(self.render_message_actions(index, &message.text, true, cx))
@@ -600,15 +626,22 @@ impl ChatView {
             Entry::Thought(message) => {
                 let open = row.open.unwrap_or(false);
                 let has_text = !message.text.trim().is_empty();
-                let title = div().text_color(muted).child("Thinking");
+                let chat = self.session.read(cx).chat();
+                let live = chat.is_busy() && index + 1 == chat.entries().len();
+                let title = div().text_color(muted);
+                let title = match live {
+                    true => pulse(("thinking", index), title.child("Thinking…")).into_any_element(),
+                    false => title.child("Thoughts").into_any_element(),
+                };
                 v_flex()
                     .gap_2()
                     .child(self.render_header(index, has_text.then_some(open), title, cx))
                     .children(row.text.as_ref().filter(|_| open && has_text).map(|text| {
                         div()
                             .debug_selector(move || format!("body-{index}"))
-                            .pl_3()
-                            .border_l_2()
+                            .ml_1()
+                            .pl_4()
+                            .border_l_1()
                             .border_color(cx.theme().border)
                             .text_sm()
                             .text_color(muted)
@@ -625,11 +658,9 @@ impl ChatView {
             Entry::Tool(tool) => self.render_tool(index, tool, row, cx).into_any_element(),
             Entry::Subagent { .. } => div().into_any_element(),
             Entry::Plan(steps) => render_plan(steps, cx).into_any_element(),
-            Entry::Permission(permission) => match permission_result(permission) {
-                Some(result) => div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(result)
+            Entry::Permission(permission) => match permission_result(permission, cx) {
+                Some((result, color)) => h_flex()
+                    .child(surface::badge(result, color, false, cx))
                     .into_any_element(),
                 None => self
                     .render_permission(index, permission, cx)
@@ -662,9 +693,19 @@ impl ChatView {
             .child(
                 div()
                     .debug_selector(move || format!("entry-{index}"))
+                    .group(message_group(index))
                     .relative()
                     .w_full()
-                    .child(content)
+                    .children(group_line)
+                    .child(match group.is_some() && group_open {
+                        // Under the line of its group.
+                        true => div()
+                            .pl_4()
+                            .when(starts_group, |calls| calls.pt_3())
+                            .child(content)
+                            .into_any_element(),
+                        false => content,
+                    })
                     .children(avatar),
             )
             .into_any_element()
@@ -672,11 +713,14 @@ impl ChatView {
 
     fn render_user(&self, index: usize, row: &Row, cx: &Context<Self>) -> impl IntoElement {
         let images = row.images.len();
-        v_flex()
+        let bubble = v_flex()
+            .debug_selector(move || format!("bubble-{index}"))
+            .min_w_0()
+            .max_w(gpui::relative(BUBBLE_WIDTH))
             .gap_2()
-            .px_3()
+            .px_4()
             .py_2()
-            .rounded(cx.theme().radius)
+            .rounded(cx.theme().radius_lg)
             .bg(cx.theme().secondary)
             // Thumbnails above the text; a click shows the whole image.
             .when(images > 0, |card| {
@@ -710,7 +754,9 @@ impl ChatView {
                         })),
                 )
             })
-            .children(row.text.as_ref().map(|text| self.render_text(text, cx)))
+            .children(row.text.as_ref().map(|text| self.render_text(text, cx)));
+        // Only as wide as its text, at the right.
+        h_flex().w_full().justify_end().child(bubble)
     }
 
     fn render_tool(
@@ -724,75 +770,119 @@ impl ChatView {
         let exit_code = tool.output.as_ref().and_then(|output| output.exit_code);
         let exit_code = exit_code.filter(|code| *code != 0);
         let has_output = tool.output.as_ref().is_some_and(|it| !it.text().is_empty());
-        let title = h_flex()
+        let opens = !tool.content.is_empty() || has_output;
+        let muted = cx.theme().muted_foreground;
+        let badge = match exit_code {
+            Some(code) => div()
+                .debug_selector(move || format!("exit-code-{index}-{code}"))
+                .child(surface::badge(
+                    format!("Exit code {code}"),
+                    cx.theme().danger,
+                    false,
+                    cx,
+                ))
+                .into_any_element(),
+            None if self.waits_for_permission(tool, cx) => {
+                surface::badge("Needs approval", cx.theme().warning, false, cx)
+            }
+            None if tool.runs_in_background() => {
+                surface::badge("In background", cx.theme().info, true, cx)
+            }
+            None => surface::status_badge(tool.status, cx),
+        };
+        let title = div()
+            .debug_selector(move || format!("title-{index}"))
+            .min_w_0()
+            .when(!open, |title| title.truncate())
+            .child(tool.title.clone());
+        let (added, removed) = row.changes();
+        let header = h_flex()
+            .id(("header", index))
+            .debug_selector(move || format!("header-{index}"))
             .items_start()
             .gap_2()
-            .min_w_0()
-            .child(first_line(tool_icon(tool, cx)))
-            .children(tool.subagent.clone().map(|kind| {
-                div()
-                    .flex_none()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(kind)
-            }))
-            .child({
-                let title = div()
-                    .debug_selector(move || format!("title-{index}"))
-                    .min_w_0()
-                    .when(!open, |title| title.truncate())
-                    .child(tool.title.clone());
-                match tool.status.is_finished() {
-                    true => title.into_any_element(),
-                    false => pulse(("pulse", index), title).into_any_element(),
-                }
-            })
-            .children(exit_code.map(|code| {
-                div()
-                    .debug_selector(move || format!("exit-code-{index}-{code}"))
-                    .flex_none()
-                    .text_xs()
-                    .text_color(cx.theme().danger)
-                    .child(format!("exit code {code}"))
-            }));
-        // An open diff names its own file.
-        let files = tool.locations.iter().enumerate().filter(|(_, path)| {
-            !row.bodies.iter().any(|body| {
-                open && matches!(body, Body::Diff { path: shown, .. } if shown == *path)
-            })
-        });
-        v_flex()
             .px_3()
             .py_2()
-            .gap_1()
-            .child(self.render_header(
-                index,
-                (!tool.content.is_empty() || has_output).then_some(open),
-                title,
-                cx,
-            ))
+            .text_sm()
+            .child(first_line(kind_icon(tool, cx)))
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_x_2()
-                    .children(files.map(|(file, path)| {
-                        self.render_file_link(format!("file-{index}-{file}"), path, cx)
-                    })),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(match tool.status.is_finished() {
+                        true => title.into_any_element(),
+                        false => pulse(("pulse", index), title).into_any_element(),
+                    }),
             )
-            .when(open && has_output, |card| {
-                card.child(self.render_output(index, tool, row, cx))
+            // An open diff shows its own.
+            .when(!open && added + removed > 0, |header| {
+                header.child(first_line(surface::diff_stats(added, removed, cx)))
             })
-            .when(open && !row.bodies.is_empty(), |card| {
+            .child(first_line(badge))
+            .when(opens, |header| {
+                let icon = match open {
+                    true => IconName::ChevronDown,
+                    false => IconName::ChevronRight,
+                };
+                header
+                    .cursor_pointer()
+                    .hover(|header| header.bg(cx.theme().accent.opacity(0.6)))
+                    .child(first_line(Icon::new(icon).xsmall().text_color(muted)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, !open, cx)))
+            });
+        // An open diff names its own file.
+        let files: Vec<_> = (tool.locations.iter().enumerate())
+            .filter(|(_, path)| {
+                !row.bodies.iter().any(|body| {
+                    open && matches!(body, Body::Diff { path: shown, .. } if shown == *path)
+                })
+            })
+            .map(|(file, path)| self.render_file_link(format!("file-{index}-{file}"), path, cx))
+            .collect();
+        surface::card(cx)
+            .child(header)
+            .when(!files.is_empty(), |card| {
+                // Under the title, past the icon.
+                card.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_x_2()
+                        .pl(px(34.))
+                        .pr_3()
+                        .pb_2()
+                        .children(files),
+                )
+            })
+            .when(open && (has_output || !row.bodies.is_empty()), |card| {
                 card.child(
                     v_flex()
-                        .debug_selector(move || format!("body-{index}"))
                         .gap_2()
-                        .children(
-                            row.bodies
-                                .iter()
-                                .enumerate()
-                                .map(|(part, body)| self.render_body(index, part, body, cx)),
-                        ),
+                        .p_3()
+                        .border_t_1()
+                        .border_color(surface::hairline(cx))
+                        .when(has_output, |body| {
+                            body.child(self.render_output(index, tool, row, cx))
+                        })
+                        .when(!row.bodies.is_empty(), |body| {
+                            body.child(
+                                v_flex()
+                                    .debug_selector(move || format!("body-{index}"))
+                                    .gap_2()
+                                    .children(row.bodies.iter().enumerate().map(|(part, body)| {
+                                        self.render_body(index, part, body, cx)
+                                    })),
+                            )
+                        }),
                 )
+            })
+    }
+
+    fn waits_for_permission(&self, tool: &ToolCall, cx: &App) -> bool {
+        let entries = self.session.read(cx).chat().entries();
+        !tool.status.is_finished()
+            && entries.iter().any(|entry| {
+                matches!(entry, Entry::Permission(it)
+                    if it.tool_id == tool.id && it.answer == Answer::Waiting)
             })
     }
 
@@ -804,25 +894,19 @@ impl ChatView {
     ) -> impl IntoElement {
         // The card of the tool call cuts a long command short.
         let request = self.session.read(cx).chat().tool(&permission.tool_id);
-        v_flex()
+        let first_allow = permission.options.iter().position(|option| option.allows);
+        surface::card(cx)
             .debug_selector(move || format!("permission-{index}"))
-            .px_3()
-            .py_2()
-            .gap_2()
+            .p_4()
+            .gap_3()
             .text_sm()
-            .border_1()
             .border_color(cx.theme().warning)
-            .rounded(cx.theme().radius)
-            .child("Claude asks for your permission")
+            .child(surface::title("Claude asks for your permission"))
             .children(request.map(|tool| {
-                div()
+                surface::inset(cx)
                     .id(("permission-request", index))
                     .max_h(px(MAX_BODY_HEIGHT))
                     .overflow_y_scroll()
-                    .px_2()
-                    .py_1()
-                    .bg(cx.theme().secondary)
-                    .rounded(cx.theme().radius)
                     .font_family(cx.theme().mono_font_family.clone())
                     .child(tool.title.clone())
             }))
@@ -843,7 +927,12 @@ impl ChatView {
                                 div().debug_selector(move || selector).child(
                                     Button::new(id)
                                         .small()
-                                        .when(option.allows, |button| button.primary())
+                                        // One choice stands out: the first that allows.
+                                        .map(|button| match option.allows {
+                                            true if first_allow == Some(number) => button.primary(),
+                                            true => button.ghost(),
+                                            false => button.outline(),
+                                        })
                                         .label(option.name.clone())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.session
@@ -876,22 +965,40 @@ impl ChatView {
                 state,
                 lines,
                 hunks,
+                added,
+                removed,
             } => {
                 // The diff fills its parent, so its height comes from its lines.
                 let line_height = f32::from(cx.theme().mono_font_size) * 1.6;
                 let separators = *hunks as f32 * 4.;
-                let borders = 2.;
-                let height = *lines as f32 * line_height + separators + borders;
-                v_flex()
-                    .child(h_flex().child(self.render_file_link(
-                        format!("diff-file-{index}-{part}"),
-                        path,
-                        cx,
-                    )))
+                let height = *lines as f32 * line_height + separators;
+                surface::card(cx)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .px_3()
+                            .py_1()
+                            .bg(cx.theme().muted.opacity(0.35))
+                            .child(
+                                Icon::new(IconName::File)
+                                    .xsmall()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(self.render_file_link(
+                                format!("diff-file-{index}-{part}"),
+                                path,
+                                cx,
+                            ))
+                            .child(div().flex_1())
+                            .child(surface::diff_stats(*added, *removed, cx)),
+                    )
                     .child(
                         div().h(px(height.min(MAX_BODY_HEIGHT))).child(
                             Diff::new(state)
                                 .header_visible(false)
+                                // The card has the border.
+                                .border_0()
                                 // An edit has only the replaced text, not where it is.
                                 .line_number(false)
                                 .hunk_separator(DiffHunkSeparator::Simple),
@@ -937,6 +1044,39 @@ impl ChatView {
                 .child(reply())
                 .child(reply()),
         )
+    }
+
+    /// Whether the session is open and nobody wrote yet.
+    fn is_new(&self, cx: &App) -> bool {
+        let session = self.session.read(cx);
+        *session.phase() == Phase::Open && session.chat().entries().is_empty()
+    }
+
+    /// Who answers, in place of the messages that a new chat does not have.
+    fn render_welcome(&self, cx: &Context<Self>) -> impl IntoElement {
+        let size = px(48.);
+        let (avatar, title) = match &self.bot {
+            Some(bot) => (bot_avatar(bot, size, cx), bot.name.clone()),
+            None => (claude_avatar(size, cx), "How can I help?".into()),
+        };
+        let cwd = self.session.read(cx).cwd();
+        let folder = cwd.file_name().unwrap_or(cwd.as_os_str()).display();
+        v_flex()
+            .debug_selector(|| "chat-welcome".into())
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_6()
+            .child(avatar)
+            .child(surface::title(title).text_lg())
+            .child(
+                div()
+                    .text_sm()
+                    .text_center()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("Ask about {folder}, or describe a change")),
+            )
     }
 
     /// Why the session cannot go on.
@@ -1030,6 +1170,7 @@ impl Render for ChatView {
             .child(div().flex_1().min_h_0().map(|area| {
                 match self.render_skeleton(cx) {
                     Some(skeleton) => area.child(skeleton),
+                    None if self.is_new(cx) => area.child(self.render_welcome(cx)),
                     // A hidden row must not leave a gap.
                     None => area.child(
                         MessageScroller::new("chat", self.scroller.clone(), render_row)
@@ -1056,6 +1197,14 @@ impl Render for ChatView {
 }
 
 impl Row {
+    /// How many lines the diffs add and remove.
+    fn changes(&self) -> (usize, usize) {
+        (self.bodies.iter()).fold((0, 0), |(plus, minus), body| match body {
+            Body::Diff { added, removed, .. } => (plus + added, minus + removed),
+            Body::Text(_) => (plus, minus),
+        })
+    }
+
     /// An edit shows its diff unless the user closes it.
     fn is_open(&self, tool: &ToolCall) -> bool {
         self.open.unwrap_or_else(|| {
@@ -1108,6 +1257,8 @@ fn body(content: &ToolContent, cx: &mut App) -> Body {
             let lines = patch.lines().skip(2).count() - hunks;
             match DiffFile::parse(&patch) {
                 Ok(files) if lines > 0 => Body::Diff {
+                    added: files.iter().map(|file| file.additions()).sum(),
+                    removed: files.iter().map(|file| file.deletions()).sum(),
                     path: path.clone(),
                     state: cx.new(|cx| DiffState::new(files, cx)),
                     lines,
@@ -1121,6 +1272,11 @@ fn body(content: &ToolContent, cx: &mut App) -> Body {
             }
         }
     }
+}
+
+/// The hover group of the entry at `index`, which shows its actions.
+fn message_group(index: usize) -> SharedString {
+    format!("message-{index}").into()
 }
 
 /// A unified diff. Its file name has only the extension of `path`, which selects
@@ -1216,10 +1372,15 @@ fn pulse(id: impl Into<gpui::ElementId>, text: gpui::Div) -> impl IntoElement {
 /// terminal runs a command and a wrench is any other tool. Until then, its
 /// status.
 fn tool_icon(tool: &ToolCall, cx: &App) -> AnyElement {
-    use gpui_kit_assets::IconName as Kit;
     if tool.status != ToolStatus::Done || tool.subagent.is_some() {
         return status_icon(tool.status, cx);
     }
+    kind_icon(tool, cx)
+}
+
+/// What a tool call does.
+fn kind_icon(tool: &ToolCall, cx: &App) -> AnyElement {
+    use gpui_kit_assets::IconName as Kit;
     let name = match tool.kind {
         ToolKind::Read | ToolKind::Search => Kit::Book,
         ToolKind::Edit | ToolKind::Delete | ToolKind::Move => Kit::Pencil,
@@ -1253,34 +1414,74 @@ fn status_icon(status: ToolStatus, cx: &App) -> AnyElement {
 }
 
 fn render_plan(steps: &[PlanStep], cx: &App) -> impl IntoElement {
-    v_flex()
-        .gap_1()
+    let theme = cx.theme();
+    let (muted, total) = (theme.muted_foreground, steps.len());
+    let done = (steps.iter())
+        .filter(|step| step.status == PlanStatus::Done)
+        .count();
+    surface::card(cx)
+        .p_3()
+        .gap_2()
         .text_sm()
+        .child(
+            h_flex()
+                .justify_between()
+                .text_xs()
+                .text_color(muted)
+                .child(surface::title("Plan"))
+                .child(
+                    div()
+                        .font_family(theme.mono_font_family.clone())
+                        .child(format!("{done}/{total}")),
+                ),
+        )
+        .child(surface::progress(done as f32 / total.max(1) as f32, cx))
         .children(steps.iter().map(|step| {
             let icon = match step.status {
-                PlanStatus::Pending => status_icon(ToolStatus::Cancelled, cx),
-                PlanStatus::Running => status_icon(ToolStatus::Running, cx),
-                PlanStatus::Done => status_icon(ToolStatus::Done, cx),
+                PlanStatus::Pending => div()
+                    .size(px(11.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(muted)
+                    .into_any_element(),
+                PlanStatus::Running => running_icon(cx),
+                PlanStatus::Done => Icon::new(IconName::CircleCheck)
+                    .xsmall()
+                    .text_color(theme.success)
+                    .into_any_element(),
             };
             h_flex()
+                .items_start()
                 .gap_2()
-                .when(step.status == PlanStatus::Done, |step| {
-                    step.text_color(cx.theme().muted_foreground)
+                .when(step.status != PlanStatus::Running, |step| {
+                    step.text_color(muted)
                 })
-                .child(icon)
-                .child(div().min_w_0().child(step.text.clone()))
+                // One width for each icon, so the texts line up.
+                .child(first_line(h_flex().w(px(14.)).justify_center().child(icon)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .when(step.status == PlanStatus::Done, |text| text.line_through())
+                        .child(step.text.clone()),
+                )
         }))
 }
 
 /// `None` while the request waits for an answer.
-fn permission_result(permission: &Permission) -> Option<String> {
+fn permission_result(permission: &Permission, cx: &App) -> Option<(String, Hsla)> {
+    let muted = cx.theme().muted_foreground;
     Some(match &permission.answer {
         Answer::Waiting => return None,
         Answer::Chosen(id) => {
             let option = permission.options.iter().find(|option| option.id == *id);
-            format!("You answered: {}", option.map_or(id, |option| &option.name))
+            let color = match option {
+                Some(option) if option.allows => cx.theme().success,
+                _ => muted,
+            };
+            let name = option.map_or(id, |option| &option.name);
+            (format!("You answered: {name}"), color)
         }
-        Answer::Cancelled => "Permission request cancelled".into(),
+        Answer::Cancelled => ("Permission request cancelled".into(), muted),
     })
 }
 
@@ -1480,6 +1681,41 @@ mod tests {
                 "{width}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn a_message_of_the_user_is_as_wide_as_its_text(cx: &mut TestAppContext) {
+        let (events, _, _, cx) = open(cx);
+        for (text, selector) in [("hi", "bubble-0"), (&*"long ".repeat(200), "bubble-1")] {
+            let prompt = Update::PromptSent(text.into());
+            events.unbounded_send(Event::Chat(prompt)).unwrap();
+            settle(cx);
+            let thread = cx.debug_bounds("input-bar").unwrap();
+            let bubble = cx.debug_bounds(selector).unwrap();
+            assert_eq!(bubble.right(), thread.right(), "at the right");
+            let part = bubble.size.width / thread.size.width;
+            match text {
+                "hi" => assert!(part < 0.2, "{part}"),
+                _ => assert!(part > 0.7 && part <= BUBBLE_WIDTH + 0.01, "{part}"),
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_new_chat_welcomes_until_the_first_message(cx: &mut TestAppContext) {
+        let (events, _, _, cx) = open(cx);
+        assert!(
+            cx.debug_bounds("chat-welcome").is_none(),
+            "not while it opens"
+        );
+        let session_id = "s".into();
+        events.unbounded_send(Event::Opened { session_id }).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("chat-welcome").is_some());
+        let prompt = Update::PromptSent("hi".into());
+        events.unbounded_send(Event::Chat(prompt)).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("chat-welcome").is_none());
     }
 
     #[gpui::test]
@@ -1821,6 +2057,132 @@ mod tests {
         click(cx, "subagent-0");
         click(cx, "close-subagent");
         assert!(cx.debug_bounds("subagent-panel").is_none());
+    }
+
+    #[gpui::test]
+    fn calls_that_are_done_fold_into_one_line(cx: &mut TestAppContext) {
+        let (events, _, _, cx) = open(cx);
+        let send = |update, cx: &mut VisualTestContext| {
+            events.unbounded_send(Event::Chat(update)).unwrap();
+            settle(cx);
+        };
+        let call = |id: &str, status| {
+            Update::Tool(ToolUpdate {
+                id: id.into(),
+                title: Some(id.into()),
+                kind: Some(ToolKind::Execute),
+                status: Some(status),
+                ..Default::default()
+            })
+        };
+        send(Update::PromptSent("go".into()), cx);
+        send(call("a", ToolStatus::Done), cx);
+        send(call("b", ToolStatus::Running), cx);
+        assert!(cx.debug_bounds("group-1").is_none());
+        let before = cx.debug_bounds("title-2").unwrap().top();
+        send(call("b", ToolStatus::Done), cx);
+        assert!(cx.debug_bounds("group-1").is_some());
+        assert!(cx.debug_bounds("title-1").is_none() && cx.debug_bounds("title-2").is_none());
+
+        click(cx, "group-1");
+        assert!(cx.debug_bounds("title-1").is_some());
+        assert!(
+            cx.debug_bounds("title-2").unwrap().top() > before,
+            "under the line"
+        );
+        // One that comes later joins the open group.
+        send(call("c", ToolStatus::Done), cx);
+        assert!(cx.debug_bounds("title-3").is_some());
+        click(cx, "group-1");
+        assert!(cx.debug_bounds("title-1").is_none() && cx.debug_bounds("title-3").is_none());
+    }
+
+    #[gpui::test]
+    fn a_command_in_the_background_shows_its_output_in_the_panel(cx: &mut TestAppContext) {
+        let (events, _, _, cx) = open(cx);
+        let send = |event, cx: &mut VisualTestContext| {
+            events.unbounded_send(event).unwrap();
+            settle(cx);
+        };
+        let server = |change: &dyn Fn(&mut ToolUpdate)| {
+            let mut update = ToolUpdate {
+                id: "t".into(),
+                ..Default::default()
+            };
+            change(&mut update);
+            Event::Chat(Update::Tool(update))
+        };
+        let print = |text: &str| {
+            let text = text.to_owned();
+            server(&move |it| it.output = Some(OutputUpdate::Append(text.clone())))
+        };
+        let session_id = "s".into();
+        send(Event::Opened { session_id }, cx);
+        send(Event::Chat(Update::PromptSent("serve".into())), cx);
+        send(
+            server(&|it| {
+                it.title = Some("npm run dev".into());
+                it.kind = Some(ToolKind::Execute);
+                it.status = Some(ToolStatus::Done);
+                it.background = true;
+            }),
+            cx,
+        );
+        send(Event::Chat(Update::AgentChunk(chunk("It runs."))), cx);
+        send(Event::Chat(Update::TurnEnded(TurnEnd::Done)), cx);
+        // It goes on after its turn, and leaves the input free.
+        assert!(cx.debug_bounds("stop").is_none());
+        click(cx, "running-badge");
+        click(cx, "running-command-0");
+        assert!(cx.debug_bounds("subagent-panel").is_some());
+        assert!(cx.debug_bounds("no-output").is_some());
+        send(print("one\n"), cx);
+        assert!(cx.debug_bounds("output-1-1").is_some());
+        send(print("two\n"), cx);
+        assert!(cx.debug_bounds("output-1-2").is_some(), "as it arrives");
+
+        send(server(&|it| it.exited = true), cx);
+        assert!(cx.debug_bounds("subagent-working").is_none());
+        assert!(cx.debug_bounds("output-1-2").is_some());
+        click(cx, "close-subagent");
+        assert!(cx.debug_bounds("running-badge").is_none());
+    }
+
+    #[gpui::test]
+    fn commands_in_the_background_end_with_their_process(cx: &mut TestAppContext) {
+        let (events, view, _, cx) = open(cx);
+        let launch = |id: &str| {
+            Event::Chat(Update::Tool(ToolUpdate {
+                id: id.into(),
+                status: Some(ToolStatus::Done),
+                background: true,
+                ..Default::default()
+            }))
+        };
+        let status = |id: &str, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                view.session.read(cx).chat().tool(id).unwrap().status
+            })
+        };
+        events.unbounded_send(launch("past")).unwrap();
+        let session_id = "s".into();
+        events.unbounded_send(Event::Opened { session_id }).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("running-badge").is_none());
+        assert_eq!(status("past", cx), ToolStatus::Done);
+
+        events.unbounded_send(launch("now")).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("running-badge").is_some());
+        let failure = Failure {
+            command: "claude".into(),
+            message: "gone".into(),
+            stderr: String::new(),
+        };
+        events.unbounded_send(Event::Failed(failure)).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("running-badge").is_none());
+        assert_eq!(status("now", cx), ToolStatus::Cancelled);
     }
 
     #[gpui::test]

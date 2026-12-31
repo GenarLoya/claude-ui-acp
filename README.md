@@ -54,4 +54,10 @@ cargo run -p claude-ui --example acp_spike -- <session-folder> <output-folder> [
 cargo run -p claude-ui --example chat_view -- <session-folder> <prompt>   # shows one real turn in the app window
 ```
 
+`chat_gallery` shows made-up turns, to look at the chat without using quota:
+
+```sh
+cargo run -p claude-ui --example chat_gallery -- [start|calls|work|waiting|empty] [light]
+```
+
 The ACP spike uses `CLAUDE_UI_ACP_ADAPTER` as the adapter path when it is set.

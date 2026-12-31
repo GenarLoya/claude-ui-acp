@@ -22,7 +22,11 @@ The system SHALL start Claude Code sessions by spawning the Claude Code ACP adap
 - **THEN** the chat shows that Claude Code needs a login and how to run it, and does not send the prompt
 
 ### Requirement: Structured chat rendering
-The chat SHALL render user messages, streamed agent text as Markdown, thinking blocks (collapsed), tool calls with their status and file diffs, and the agent's plan.
+The chat SHALL render user messages, streamed agent text as Markdown, thinking blocks (collapsed), tool calls with their status and file diffs, and the agent's plan. A user message SHALL be a bubble at the right, as wide as its text up to a part of the chat. Each tool call SHALL be a card with an icon for what it does and a badge with its state. The plan SHALL show how many of its steps are done. The actions of a message SHALL show while the pointer is on it, and always on the last one.
+
+#### Scenario: New chat
+- **WHEN** a session is open and has no messages
+- **THEN** the chat shows the avatar of who answers and a welcome, until the first message
 
 #### Scenario: Streaming reply
 - **WHEN** the agent streams message chunks
@@ -30,7 +34,7 @@ The chat SHALL render user messages, streamed agent text as Markdown, thinking b
 
 #### Scenario: Tool call with edit
 - **WHEN** the agent reports a tool call that edits a file
-- **THEN** the chat shows the tool call with its status and a collapsible diff, and clicking the file path opens it in a file tab
+- **THEN** the chat shows the tool call with its status and a collapsible diff with the count of added and removed lines, which stays when the diff is closed, and clicking the file path opens it in a file tab
 
 #### Scenario: A finished turn
 - **WHEN** a turn ends
@@ -38,7 +42,18 @@ The chat SHALL render user messages, streamed agent text as Markdown, thinking b
 
 #### Scenario: A running command
 - **WHEN** a tool call is pending or running
-- **THEN** its status is a grid of twinkling squares in the theme's primary color and its title fades in and out until it finishes; once done, its icon says what it did: a book for a read or search, a pencil for an edit, a terminal for a command and a wrench for any other tool
+- **THEN** its badge has a grid of twinkling squares in the theme's primary color and its title fades in and out until it finishes; its icon says what it does: a book for a read or search, a pencil for an edit, a terminal for a command and a wrench for any other tool
+
+### Requirement: Groups of tool calls
+The chat SHALL fold two or more finished tool calls that come one after another into one line that sums them up, such as "Read 2 files, ran 1 search and ran 2 commands", with the count of those that failed and of those that still run in the background. The thoughts and the answered permissions between the calls SHALL fold with them. Edits, subagents, calls that run and calls that wait for a permission SHALL NOT fold.
+
+#### Scenario: Calls finish
+- **WHEN** a second call in a row finishes
+- **THEN** one line stands for both, and clicking it shows and folds them
+
+#### Scenario: Edit between calls
+- **WHEN** the agent edits a file between other calls
+- **THEN** the edit shows with its diff, and the calls before and after it are in separate groups
 
 ### Requirement: Avatars
 The chat SHALL show who writes beside the messages: the user at the right of each of their messages, and who answers at the left of the first message of each answer. In the chats of a bot, who answers SHALL have the bot's avatar. The user SHALL have their desktop picture, or else the initial of their system user name.
@@ -132,7 +147,7 @@ The system SHALL show each ACP permission request inline with the options the ag
 
 #### Scenario: Approve a command
 - **WHEN** the agent requests permission to run a command
-- **THEN** the chat shows the command and the offered options, the session state becomes "needs you", and choosing an option resumes the turn
+- **THEN** the chat shows the command and the offered options, of which only the first that allows stands out, the tool call says "Needs approval", the session state becomes "needs you", and choosing an option resumes the turn
 
 ### Requirement: Model and mode selection
 The chat input SHALL offer the models and modes that the agent advertises, and SHALL apply a selection to the session.
@@ -223,6 +238,25 @@ The chat SHALL show the output of a command that the agent runs, as the agent se
 #### Scenario: Markup in the output
 - **WHEN** a command prints text that looks like Markdown
 - **THEN** the block shows the characters as they were printed
+
+### Requirement: Commands in the background
+A command that runs in the background SHALL show as "In background" until it exits, also after its turn ends, and SHALL NOT keep the input from sending. The "N running" badge over the input SHALL list it with the running subagents. Choosing it SHALL open a panel with the command and its output as it arrives.
+
+#### Scenario: Command exits
+- **WHEN** a command in the background exits
+- **THEN** it leaves the badge, and its card shows that it completed, its exit code when that is not zero, or that it was stopped
+
+#### Scenario: Slow command
+- **WHEN** the agent moves a command to the background because it takes too long
+- **THEN** it shows as one that was started there
+
+#### Scenario: Adapter exits
+- **WHEN** the adapter exits while commands run in the background
+- **THEN** they show as stopped
+
+#### Scenario: Past session
+- **WHEN** the user opens a past session that started commands in the background
+- **THEN** none of them shows as running
 
 ### Requirement: Context use
 The chat SHALL show which share of the context window the session uses, once the agent reports it, with the token counts in a tooltip.

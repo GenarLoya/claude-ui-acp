@@ -392,13 +392,16 @@ fn tool_update(update: ToolCallUpdate) -> ToolUpdate {
     let subagent = input("subagent_type");
     let prompt = subagent.is_some().then(|| input("prompt")).flatten();
     // A subagent runs in the background when the call asks for it or its
-    // definition does, which only its result tells.
+    // definition does, which only its result tells. So does a command that went
+    // there when it took too long.
     let response =
         (update.meta.as_ref()).and_then(|meta| meta.get("claudeCode")?.get("toolResponse"));
     let background = (fields.raw_input.as_ref())
         .is_some_and(|input| input["run_in_background"] == true)
         || response.is_some_and(|response| {
-            response["isAsync"] == true || response["status"] == "async_launched"
+            response["isAsync"] == true
+                || response["status"] == "async_launched"
+                || response["backgroundTaskId"].is_string()
         });
     ToolUpdate {
         id: update.tool_call_id.to_string(),
@@ -447,6 +450,7 @@ fn tool_update(update: ToolCallUpdate) -> ToolUpdate {
         subagent,
         prompt,
         background,
+        exited: (update.meta.as_ref()).is_some_and(|meta| meta.contains_key("terminal_exit")),
         parent: claude_code(&update.meta, "parentToolUseId").map(Into::into),
     }
 }
@@ -954,6 +958,15 @@ mod tests {
                 .starts_with("Command running in background")
         );
         assert_eq!(background.1.exit_code, None);
+        // It ran on after its call was done, until its terminal exited.
+        let transcript = include_str!("../../../tests/fixtures/acp/command_output.jsonl");
+        let running = |lines: usize| {
+            let part: Vec<_> = transcript.lines().take(lines).collect();
+            let (chat, _) = replay(&part.join("\n"));
+            chat.tool("tool-2").unwrap().runs_in_background()
+        };
+        assert!(running(16) && running(18));
+        assert!(!running(19));
         // The result has the whole output again, which shows once.
         let lines: Vec<_> = (1..=12).map(|line| format!("line {line}")).collect();
         assert_eq!(long.1.text(), lines.join("\n"));

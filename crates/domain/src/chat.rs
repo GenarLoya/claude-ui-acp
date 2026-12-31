@@ -113,9 +113,11 @@ pub struct ToolCall {
     pub subagent: Option<String>,
     /// What the call asked its subagent to do.
     pub prompt: Option<String>,
-    /// The subagent runs in the background: its call ends when it starts, and
-    /// the turn ends when it is done.
+    /// The subagent or the command runs in the background: its call ends when
+    /// it starts. The turn waits for a subagent, but not for a command.
     pub background: bool,
+    /// The command of the call ended, also one in the background.
+    pub exited: bool,
     /// The call that launched the subagent that made this call.
     pub parent: Option<String>,
 }
@@ -182,6 +184,7 @@ pub struct ToolUpdate {
     pub subagent: Option<String>,
     pub prompt: Option<String>,
     pub background: bool,
+    pub exited: bool,
     pub parent: Option<String>,
 }
 
@@ -279,6 +282,11 @@ pub enum Update {
         text: String,
     },
     TurnEnded(TurnEnd),
+    /// The process that ran the commands in the background is gone. `stopped`
+    /// when it was seen to go, and not in the past.
+    CommandsEnded {
+        stopped: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -287,6 +295,14 @@ pub enum TurnEnd {
     Cancelled,
     /// The turn or its session broke off, with the reason.
     Failed(String),
+}
+
+/// What an entry is for a group of calls.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupPart {
+    Call,
+    Between,
+    Break,
 }
 
 /// Claude Code saves a stop as a message of the user, which comes back when the
@@ -419,6 +435,50 @@ impl Chat {
         }
     }
 
+    /// The calls around the entry at `index` that one line stands for: two or
+    /// more that are done and come one after another, with the thoughts and the
+    /// given permissions between them.
+    pub fn call_group(&self, index: usize) -> Option<Range<usize>> {
+        let start = self.calls_start(index);
+        let end = (index..self.entries.len())
+            .find(|index| self.group_part(*index) == GroupPart::Break)
+            .unwrap_or(self.entries.len());
+        let is_call = |index: &usize| self.group_part(*index) == GroupPart::Call;
+        let first = (start..end).find(is_call)?;
+        let last = (start..end).rfind(|index| {
+            is_call(index) || matches!(self.entries[*index], Entry::Permission(_))
+        })?;
+        let group = first..last + 1;
+        (group.contains(&index) && group.clone().filter(is_call).count() > 1).then_some(group)
+    }
+
+    /// The first entry whose group can change with the entry at `index`.
+    pub fn calls_start(&self, index: usize) -> usize {
+        (0..index)
+            .rev()
+            .take_while(|index| self.group_part(*index) != GroupPart::Break)
+            .last()
+            .unwrap_or(index)
+    }
+
+    fn group_part(&self, index: usize) -> GroupPart {
+        match self.entries.get(index) {
+            // What a subagent does and says does not show between the calls.
+            Some(Entry::Subagent { .. }) => GroupPart::Between,
+            Some(Entry::Tool(tool)) if tool.parent.is_some() && self.parent(index).is_some() => {
+                GroupPart::Between
+            }
+            Some(Entry::Tool(tool)) if tool.folds() => GroupPart::Call,
+            Some(Entry::Thought(_)) => GroupPart::Between,
+            Some(Entry::Permission(permission))
+                if matches!(permission.answer, Answer::Chosen(_)) =>
+            {
+                GroupPart::Between
+            }
+            _ => GroupPart::Break,
+        }
+    }
+
     /// The tool call that launched the subagent which made the call at `index`.
     pub fn parent(&self, index: usize) -> Option<usize> {
         let parent = match self.entries.get(index)? {
@@ -527,7 +587,7 @@ impl Chat {
                 .entries
                 .iter()
                 .position(|entry| matches!(entry, Entry::Compaction(known) if known.id == *id)),
-            Update::TurnEnded(_) => Some(0),
+            Update::TurnEnded(_) | Update::CommandsEnded { .. } => Some(0),
             Update::UserChunk(_) | Update::AgentChunk(_) | Update::ThoughtChunk(_) => {
                 self.entries.len().checked_sub(1)
             }
@@ -631,6 +691,18 @@ impl Chat {
             }
             Update::CompactionSummary { id, text } => self.compaction(id).summary += &text,
             Update::TurnEnded(end) => self.end_turn(end),
+            Update::CommandsEnded { stopped } => {
+                for entry in &mut self.entries {
+                    if let Entry::Tool(tool) = entry
+                        && tool.runs_in_background()
+                    {
+                        tool.exited = true;
+                        if stopped {
+                            tool.status = ToolStatus::Cancelled;
+                        }
+                    }
+                }
+            }
         }
         first..self.entries.len()
     }
@@ -672,6 +744,7 @@ impl Chat {
             subagent: None,
             prompt: None,
             background: false,
+            exited: false,
             parent: None,
         };
         tool.update(update);
@@ -819,6 +892,7 @@ impl ToolCall {
             subagent,
             prompt,
             background,
+            exited,
             parent,
         } = update;
         if output.is_some() || exit_code.is_some() {
@@ -855,9 +929,56 @@ impl ToolCall {
             self.prompt = prompt;
         }
         self.background |= background;
+        self.exited |= exited;
         if parent.is_some() {
             self.parent = parent;
         }
+        if exited && self.background {
+            self.read_closing_line();
+        }
+    }
+
+    /// Whether the call left a command that still runs.
+    pub fn runs_in_background(&self) -> bool {
+        self.background
+            && self.subagent.is_none()
+            && self.status == ToolStatus::Done
+            && !self.exited
+    }
+
+    /// How a command in the background ended, which only the last line of its
+    /// output tells: "[exited with code 3]" or "[killed]".
+    fn read_closing_line(&mut self) {
+        let Some(output) = &mut self.output else {
+            return;
+        };
+        let line = output.text().trim_end().lines().last().unwrap_or_default();
+        if line == "[killed]" {
+            self.status = ToolStatus::Cancelled;
+            return;
+        }
+        let code = line
+            .strip_prefix("[exited with code ")
+            .and_then(|rest| rest.split(|c: char| c != '-' && !c.is_ascii_digit()).next())
+            .and_then(|code| code.parse().ok());
+        if let Some(code) = code {
+            output.exit_code = Some(code);
+            if code != 0 {
+                self.status = ToolStatus::Failed;
+            }
+        }
+    }
+
+    /// Whether the call is one that a line can stand for once it is done. What
+    /// an edit changed shows.
+    fn folds(&self) -> bool {
+        self.status.is_finished()
+            && self.subagent.is_none()
+            && !matches!(
+                self.kind,
+                ToolKind::Edit | ToolKind::Delete | ToolKind::Move
+            )
+            && !(self.content.iter()).any(|it| matches!(it, ToolContent::Diff { .. }))
     }
 }
 
@@ -1180,9 +1301,105 @@ mod tests {
                 subagent: None,
                 prompt: None,
                 background: false,
+                exited: false,
                 parent: None,
             })
         );
+    }
+
+    #[test]
+    fn groups_the_calls_that_are_done() {
+        let call = |id: &str, kind, status| {
+            Update::Tool(ToolUpdate {
+                kind: Some(kind),
+                ..tool(id, status)
+            })
+        };
+        let (read, run) = (ToolKind::Read, ToolKind::Execute);
+        let mut chat = chat([
+            Update::PromptSent("go".into()),
+            Update::ThoughtChunk(message("t1", "hm")),
+            call("a", read, ToolStatus::Done),
+        ]);
+        assert_eq!(chat.call_group(2), None, "one call shows by itself");
+        chat.apply(Update::ThoughtChunk(message("t2", "hm")));
+        chat.apply(call("b", run, ToolStatus::Running));
+        assert_eq!(chat.call_group(2), None, "what runs shows");
+        chat.apply(call("b", run, ToolStatus::Failed));
+        chat.apply(Update::ThoughtChunk(message("t3", "hm")));
+        assert_eq!(chat.call_group(1), None);
+        for index in 2..5 {
+            assert_eq!(chat.call_group(index), Some(2..5));
+        }
+        assert_eq!(chat.call_group(5), None, "the last thought is not between");
+        assert_eq!(chat.calls_start(5), 1);
+
+        chat.apply(call("edit", ToolKind::Edit, ToolStatus::Done));
+        chat.apply(call("c", read, ToolStatus::Done));
+        assert_eq!(chat.call_group(6), None);
+        assert_eq!(chat.call_group(7), None, "an edit splits the calls");
+    }
+
+    #[test]
+    fn a_command_waits_for_its_permission_outside_a_group() {
+        let mut chat = chat([
+            Update::PromptSent("go".into()),
+            Update::Tool(tool("a", ToolStatus::Done)),
+            Update::PermissionRequested {
+                id: "p".into(),
+                tool: tool("b", ToolStatus::Pending),
+                options: Vec::new(),
+            },
+        ]);
+        assert_eq!(chat.call_group(1), None);
+        let (id, option) = ("p".into(), "yes".into());
+        chat.apply(Update::PermissionAnswered { id, option });
+        chat.apply(Update::Tool(tool("b", ToolStatus::Done)));
+        assert_eq!(chat.call_group(3), Some(1..4), "with its permission");
+    }
+
+    #[test]
+    fn a_command_in_the_background_runs_until_it_exits() {
+        let launch = |id: &str| {
+            Update::Tool(ToolUpdate {
+                background: true,
+                ..tool(id, ToolStatus::Done)
+            })
+        };
+        let runs = |chat: &Chat, id: &str| chat.tool(id).unwrap().runs_in_background();
+        let mut chat = chat([Update::PromptSent("go".into())]);
+        for (id, line, status, code) in [
+            ("ok", "[exited with code 0]\n", ToolStatus::Done, Some(0)),
+            ("bad", "[exited with code 3]\n", ToolStatus::Failed, Some(3)),
+            ("killed", "[killed]\n", ToolStatus::Cancelled, None),
+            ("unknown", "", ToolStatus::Done, None),
+        ] {
+            chat.apply(launch(id));
+            assert!(runs(&chat, id) && !chat.subagent_runs(chat.entries().len() - 1));
+            chat.apply(Update::Tool(ToolUpdate {
+                id: id.into(),
+                output: Some(OutputUpdate::Replace(format!("hi\n{line}"))),
+                ..ToolUpdate::default()
+            }));
+            chat.apply(Update::Tool(ToolUpdate {
+                id: id.into(),
+                exited: true,
+                ..ToolUpdate::default()
+            }));
+            let tool = chat.tool(id).unwrap();
+            assert!(!tool.runs_in_background());
+            let exit_code = tool.output.as_ref().unwrap().exit_code;
+            assert_eq!((tool.status, exit_code), (status, code), "{id}");
+        }
+
+        // It goes on after its turn, but not after its process.
+        chat.apply(launch("server"));
+        chat.apply(Update::TurnEnded(TurnEnd::Cancelled));
+        assert!(runs(&chat, "server"));
+        chat.apply(Update::CommandsEnded { stopped: true });
+        assert!(!runs(&chat, "server"));
+        assert_eq!(chat.tool("server").unwrap().status, ToolStatus::Cancelled);
+        assert_eq!(chat.tool("ok").unwrap().status, ToolStatus::Done);
     }
 
     #[test]

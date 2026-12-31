@@ -1195,7 +1195,7 @@ impl Render for InputBar {
             .border_1()
             .border_color(theme.border)
             .rounded(px(CARD_RADIUS))
-            .bg(theme.background)
+            .bg(theme.popover)
             // While the list of files is open, it gets these keys before the text.
             .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
                 if this.select(false, cx) {
