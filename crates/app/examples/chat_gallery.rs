@@ -95,7 +95,8 @@ fn work() -> Vec<Update> {
     ]
 }
 
-/// Calls that fold into one line, one of them still in the background.
+/// Calls that fold into one line, one of them still in the background, and a
+/// script of several lines.
 fn calls() -> Vec<Update> {
     let done = |id, title, kind| Update::Tool(tool(id, title, kind, ToolStatus::Done));
     vec![
@@ -126,7 +127,7 @@ fn calls() -> Vec<Update> {
         }),
         Update::Tool(tool(
             "c2",
-            "curl localhost:3000",
+            "for path in / /health /items; do\n  curl -s localhost:3000$path\n  echo\ndone",
             ToolKind::Execute,
             ToolStatus::Running,
         )),

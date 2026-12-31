@@ -333,6 +333,7 @@ impl ChatView {
                 .child(
                     h_flex()
                         .debug_selector(|| "working-for".into())
+                        .justify_end()
                         .gap_2()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
@@ -356,6 +357,8 @@ impl ChatView {
         h_flex()
             .id(("worked", user))
             .debug_selector(move || format!("worked-{user}"))
+            // At the side of who answers.
+            .self_end()
             .mt_3()
             .gap_1()
             .text_sm()
@@ -367,7 +370,7 @@ impl ChatView {
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_work(user, !open, cx)))
     }
 
-    /// Copy and Reply below a message of the user, at the right, or an answer.
+    /// Copy and Reply below a message of the user, or an answer, at the right.
     fn render_message_actions(
         &self,
         index: usize,
@@ -386,7 +389,7 @@ impl ChatView {
                     .group_hover(message_group(index), |row| row.opacity(1.))
             })
             .gap_0p5()
-            .when(mine, |row| row.justify_end())
+            .when(!mine, |row| row.justify_end())
             .text_color(cx.theme().muted_foreground)
             .child(
                 div()
@@ -545,7 +548,7 @@ impl ChatView {
     }
 
     /// Who wrote the message at `index`, beside its first line: the user at the
-    /// right, and who answers at the left.
+    /// left, and who answers at the right.
     fn render_avatar(
         &self,
         index: usize,
@@ -571,8 +574,8 @@ impl ChatView {
                 .absolute()
                 .map(|avatar| match mine {
                     // The user's text has a card around it.
-                    true => avatar.top(px(6.)).right(px(-GUTTER)),
-                    false => avatar.top(px(-2.)).left(px(-GUTTER)),
+                    true => avatar.top(px(6.)).left(px(-GUTTER)),
+                    false => avatar.top(px(-2.)).right(px(-GUTTER)),
                 })
                 .child(avatar),
         )
@@ -616,8 +619,16 @@ impl ChatView {
                 .into_any_element(),
             Entry::Agent(message) => {
                 let ends_answer = self.session.read(cx).chat().ends_answer(index);
-                div()
-                    .children(row.text.as_ref().map(|text| self.render_text(text, cx)))
+                // Only as wide as its text, at the right.
+                let text = row.text.as_ref().map(|text| {
+                    div()
+                        .debug_selector(move || format!("answer-{index}"))
+                        .min_w_0()
+                        .max_w_full()
+                        .child(self.render_text(text, cx))
+                });
+                v_flex()
+                    .child(h_flex().w_full().justify_end().children(text))
                     .when(ends_answer, |answer| {
                         answer.child(self.render_message_actions(index, &message.text, false, cx))
                     })
@@ -755,8 +766,8 @@ impl ChatView {
                 )
             })
             .children(row.text.as_ref().map(|text| self.render_text(text, cx)));
-        // Only as wide as its text, at the right.
-        h_flex().w_full().justify_end().child(bubble)
+        // Only as wide as its text, at the left.
+        h_flex().w_full().child(bubble)
     }
 
     fn render_tool(
@@ -770,7 +781,10 @@ impl ChatView {
         let exit_code = tool.output.as_ref().and_then(|output| output.exit_code);
         let exit_code = exit_code.filter(|code| *code != 0);
         let has_output = tool.output.as_ref().is_some_and(|it| !it.text().is_empty());
-        let opens = !tool.content.is_empty() || has_output;
+        let several_lines = tool.title.contains('\n');
+        let opens = !tool.content.is_empty() || has_output || several_lines;
+        // A card that opens by itself, as while it runs, keeps its title short.
+        let whole_title = row.open == Some(true);
         let muted = cx.theme().muted_foreground;
         let badge = match exit_code {
             Some(code) => div()
@@ -793,8 +807,10 @@ impl ChatView {
         let title = div()
             .debug_selector(move || format!("title-{index}"))
             .min_w_0()
-            .when(!open, |title| title.truncate())
-            .child(tool.title.clone());
+            .map(|title| match whole_title {
+                true => title.child(tool.title.clone()),
+                false => title.truncate().child(one_line(&tool.title)),
+            });
         let (added, removed) = row.changes();
         let header = h_flex()
             .id(("header", index))
@@ -1032,9 +1048,9 @@ impl ChatView {
                 .px(px(GUTTER + 12.))
                 .py_4()
                 .gap_6()
-                // A message of the user at the right, then the replies.
+                // A message of the user at the left, then the replies.
                 .child(
-                    h_flex().justify_end().child(
+                    h_flex().child(
                         Skeleton::new()
                             .w(px(240.))
                             .h(px(36.))
@@ -1299,6 +1315,12 @@ fn patch(path: &Path, old: Option<&str>, new: &str) -> String {
         .missing_newline_hint(false)
         .header(&before, &format!("b/file.{extension}"))
         .to_string()
+}
+
+/// A text of several lines, such as a script, in one.
+pub(super) fn one_line(text: &str) -> String {
+    let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    lines.collect::<Vec<_>>().join(" ")
 }
 
 /// Centers `icon` on the first line of the small text beside it, so it stays
@@ -1692,7 +1714,7 @@ mod tests {
             settle(cx);
             let thread = cx.debug_bounds("input-bar").unwrap();
             let bubble = cx.debug_bounds(selector).unwrap();
-            assert_eq!(bubble.right(), thread.right(), "at the right");
+            assert_eq!(bubble.left(), thread.left(), "at the left");
             let part = bubble.size.width / thread.size.width;
             match text {
                 "hi" => assert!(part < 0.2, "{part}"),
@@ -1745,10 +1767,14 @@ mod tests {
         send(agent("b", "Done."), cx);
         let bounds = |cx: &mut VisualTestContext, name| cx.debug_bounds(name);
         let (user, message) = (bounds(cx, "avatar-user-0"), bounds(cx, "entry-0"));
-        assert!(user.unwrap().left() > message.unwrap().right());
+        assert!(user.unwrap().right() < message.unwrap().left());
         let (claude, answer) = (bounds(cx, "avatar-agent-1"), bounds(cx, "entry-1"));
-        assert!(claude.unwrap().right() < answer.unwrap().left());
-        assert!(claude.unwrap().left() >= px(0.) && user.unwrap().right() <= px(900.));
+        assert!(claude.unwrap().left() > answer.unwrap().right());
+        assert!(user.unwrap().left() >= px(0.) && claude.unwrap().right() <= px(900.));
+        // A short answer is at the right too.
+        let text = bounds(cx, "answer-1").unwrap();
+        assert_eq!(text.right(), answer.unwrap().right());
+        assert!(text.left() > answer.unwrap().center().x, "{text:?}");
         assert!(bounds(cx, "avatar-agent-3").is_none(), "once in a turn");
 
         // With the work folded, the answer is the first message that shows.
@@ -1759,8 +1785,35 @@ mod tests {
         cx.simulate_resize(size(px(400.), px(700.)));
         settle(cx);
         let user = bounds(cx, "avatar-user-0").unwrap();
-        assert!(user.right() <= px(400.), "{user:?}");
-        assert!(bounds(cx, "avatar-agent-3").unwrap().left() >= px(0.));
+        assert!(user.left() >= px(0.), "{user:?}");
+        assert!(bounds(cx, "avatar-agent-3").unwrap().right() <= px(400.));
+    }
+
+    #[gpui::test]
+    fn a_script_takes_one_line_until_it_is_opened(cx: &mut TestAppContext) {
+        let (events, _, _, cx) = open(cx);
+        let script = Update::Tool(ToolUpdate {
+            id: "t".into(),
+            title: Some("python3 - <<'E'\nimport re\n\n    print(1)\nE".into()),
+            kind: Some(ToolKind::Execute),
+            status: Some(ToolStatus::Running),
+            ..ToolUpdate::default()
+        });
+        for update in [Update::PromptSent("hi".into()), script] {
+            events.unbounded_send(Event::Chat(update)).unwrap();
+        }
+        settle(cx);
+        let height = |cx: &mut VisualTestContext| {
+            let title = cx.debug_bounds("title-1").unwrap();
+            title.size.height
+        };
+        let short = height(cx);
+        assert!(short < px(30.), "{short:?}");
+        click(cx, "header-1");
+        assert!(height(cx) > short * 4., "all its lines");
+        click(cx, "header-1");
+        assert_eq!(height(cx), short);
+        assert_eq!(one_line("a\n\n  b  \nc"), "a b c");
     }
 
     #[gpui::test]
@@ -1791,7 +1844,14 @@ mod tests {
         // A long title is cut short in its card while it pulses.
         let title = cx.debug_bounds("title-1").unwrap();
         assert!(title.right() <= cx.debug_bounds("entry-1").unwrap().right());
-        // Open while it runs, the title wraps and the icons stay on its first line.
+        // It opens by itself while it runs, with its title still in one line.
+        let shown = cx.debug_bounds("entry-1").unwrap().size.height;
+        assert!(title.size.height < px(30.), "{title:?}");
+        // Opened by the user, the title wraps and the icons stay on its first line.
+        click(cx, "header-1");
+        let closed = cx.debug_bounds("entry-1").unwrap().size.height;
+        assert!(closed < shown, "the output hides");
+        click(cx, "header-1");
         let title = cx.debug_bounds("title-1").unwrap();
         let icon = cx.debug_bounds("running").unwrap();
         assert!(title.size.height > px(40.), "it wraps");

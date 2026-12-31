@@ -22,7 +22,7 @@ The system SHALL start Claude Code sessions by spawning the Claude Code ACP adap
 - **THEN** the chat shows that Claude Code needs a login and how to run it, and does not send the prompt
 
 ### Requirement: Structured chat rendering
-The chat SHALL render user messages, streamed agent text as Markdown, thinking blocks (collapsed), tool calls with their status and file diffs, and the agent's plan. A user message SHALL be a bubble at the right, as wide as its text up to a part of the chat. Each tool call SHALL be a card with an icon for what it does and a badge with its state. The plan SHALL show how many of its steps are done. The actions of a message SHALL show while the pointer is on it, and always on the last one.
+The chat SHALL render user messages, streamed agent text as Markdown, thinking blocks (collapsed), tool calls with their status and file diffs, and the agent's plan. A user message SHALL be a bubble at the left, as wide as its text up to a part of the chat. Each tool call SHALL be a card with an icon for what it does and a badge with its state. The plan SHALL show how many of its steps are done. The actions of a message SHALL show while the pointer is on it, and always on the last one.
 
 #### Scenario: New chat
 - **WHEN** a session is open and has no messages
@@ -44,6 +44,10 @@ The chat SHALL render user messages, streamed agent text as Markdown, thinking b
 - **WHEN** a tool call is pending or running
 - **THEN** its badge has a grid of twinkling squares in the theme's primary color and its title fades in and out until it finishes; its icon says what it does: a book for a read or search, a pencil for an edit, a terminal for a command and a wrench for any other tool
 
+#### Scenario: A command of several lines
+- **WHEN** a tool call has a title of several lines, or one longer than its card
+- **THEN** the title takes one line, also while its output shows by itself, until the user opens the card
+
 ### Requirement: Groups of tool calls
 The chat SHALL fold two or more finished tool calls that come one after another into one line that sums them up, such as "Read 2 files, ran 1 search and ran 2 commands", with the count of those that failed and of those that still run in the background. The thoughts and the answered permissions between the calls SHALL fold with them. Edits, subagents, calls that run and calls that wait for a permission SHALL NOT fold.
 
@@ -56,11 +60,11 @@ The chat SHALL fold two or more finished tool calls that come one after another 
 - **THEN** the edit shows with its diff, and the calls before and after it are in separate groups
 
 ### Requirement: Avatars
-The chat SHALL show who writes beside the messages: the user at the right of each of their messages, and who answers at the left of the first message of each answer. In the chats of a bot, who answers SHALL have the bot's avatar. The user SHALL have their desktop picture, or else the initial of their system user name.
+The chat SHALL show who writes beside the messages: the user at the left of each of their messages, and who answers at the right of the first message of each answer. The messages of the user SHALL be at the left of the chat, and the answers at the right. In the chats of a bot, who answers SHALL have the bot's avatar. The user SHALL have their desktop picture, or else the initial of their system user name.
 
 #### Scenario: Chat of a bot
 - **WHEN** a bot answers a message
-- **THEN** the user's avatar shows at the right of the message, and the bot's at the left of the answer
+- **THEN** the user's avatar shows at the left of the message, and the bot's at the right of the answer
 
 #### Scenario: Edit the bot
 - **WHEN** the user changes the avatar of a bot whose chat is open
@@ -129,6 +133,10 @@ Messages queued during a turn SHALL be kept by the app in order until they are s
 #### Scenario: Delete a queued message
 - **WHEN** the user deletes a queued message
 - **THEN** it leaves the queue and is never sent
+
+#### Scenario: A long queued message
+- **WHEN** a queued message has several lines or does not fit the width of the queue
+- **THEN** it takes one line that ends in an ellipsis, and its actions stay inside the queue
 
 #### Scenario: Reorder the queue
 - **WHEN** the user moves a queued message up or down

@@ -43,7 +43,7 @@ use crate::{
         git::{self, Branches},
     },
     session::{Phase, Session, SessionEvent},
-    ui::{image_viewer::open_image, path_row::path_row},
+    ui::{chat::one_line, image_viewer::open_image, path_row::path_row},
 };
 
 const MAX_MATCHES: usize = 8;
@@ -766,9 +766,11 @@ impl InputBar {
         let this = cx.weak_entity();
         let row = |text: &str, images: bool| {
             h_flex()
+                // To cut the text, not to push the buttons out.
+                .min_w_0()
                 .gap_2()
                 .text_sm()
-                .child(div().flex_1().min_w_0().truncate().child(text.to_owned()))
+                .child(div().flex_1().min_w_0().truncate().child(one_line(text)))
                 .when(images, |row| {
                     row.child(
                         Icon::new(gpui_kit_assets::IconName::Paperclip)
@@ -1662,6 +1664,28 @@ mod tests {
         harness.send(Event::Chat(Update::TurnEnded(TurnEnd::Done)), cx);
         assert_eq!(harness.command(), Some(Command::Prompt("c".into())));
         assert!(cx.debug_bounds("waiting-0").is_none());
+    }
+
+    #[gpui::test]
+    fn a_long_waiting_message_stays_in_one_line_of_the_queue(cx: &mut TestAppContext) {
+        let (harness, cx) = open(cx);
+        let opened = Event::Opened {
+            session_id: "s".into(),
+        };
+        harness.send(opened, cx);
+        harness.send(Event::Chat(Update::PromptSent("go".into())), cx);
+        cx.simulate_input("short");
+        harness.keys("enter", cx);
+        cx.simulate_input(&"many words ".repeat(60));
+        harness.keys("shift-enter", cx);
+        cx.simulate_input("and a second line");
+        harness.keys("enter", cx);
+
+        let bounds = |cx: &mut VisualTestContext, name| cx.debug_bounds(name).unwrap();
+        let (short, long) = (bounds(cx, "waiting-0"), bounds(cx, "waiting-1"));
+        assert_eq!(long.size.height, short.size.height);
+        assert_eq!(bounds(cx, "steer-1").right(), bounds(cx, "steer-0").right());
+        assert!(bounds(cx, "steer-1").right() <= bounds(cx, "queue").right());
     }
 
     #[gpui::test]

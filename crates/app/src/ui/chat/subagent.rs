@@ -20,8 +20,8 @@ use gpui_component::{
 };
 
 use super::{
-    ChatView, THREAD_WIDTH, duration, first_line, pulse, running_icon, status_icon, surface,
-    tool_icon,
+    ChatView, THREAD_WIDTH, duration, first_line, one_line, pulse, running_icon, status_icon,
+    surface, tool_icon,
 };
 
 /// The calls of a subagent that come one after another.
@@ -98,7 +98,7 @@ impl ChatView {
             })
             .collect();
         let doing = match (tool.status.is_finished(), calls.last()) {
-            (false, Some(call)) => call.title.clone(),
+            (false, Some(call)) => one_line(&call.title),
             (false, None) => "Starting…".into(),
             (true, _) => self.subagent_state(index, tool),
         };
@@ -118,7 +118,7 @@ impl ChatView {
             .min_w_0()
             .truncate()
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .child(tool.title.clone());
+            .child(one_line(&tool.title));
         let muted = cx.theme().muted_foreground;
         let id = tool.id.clone();
         surface::card(cx)
@@ -185,10 +185,10 @@ impl ChatView {
             .enumerate()
             .filter_map(|(index, entry)| match entry {
                 Entry::Tool(tool) if chat.subagent_runs(index) => {
-                    Some((tool.id.clone(), tool.title.clone().into(), "subagent"))
+                    Some((tool.id.clone(), one_line(&tool.title).into(), "subagent"))
                 }
                 Entry::Tool(tool) if tool.runs_in_background() => {
-                    Some((tool.id.clone(), tool.title.clone().into(), "command"))
+                    Some((tool.id.clone(), one_line(&tool.title).into(), "command"))
                 }
                 _ => None,
             })
@@ -313,7 +313,7 @@ impl ChatView {
                                     .min_w_0()
                                     .truncate()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(tool.title.clone()),
+                                    .child(one_line(&tool.title)),
                             )
                             .children(tool.subagent.clone().map(|kind| {
                                 div()
@@ -643,7 +643,7 @@ impl ChatView {
                                 .gap_2()
                                 .min_w_0()
                                 .child(tool_icon(tool, cx))
-                                .child(div().min_w_0().truncate().child(tool.title.clone()))
+                                .child(div().min_w_0().truncate().child(one_line(&tool.title)))
                                 // A subagent's own subagent opens in its place.
                                 .when_some(launch, |line, id| {
                                     line.cursor_pointer().on_click(cx.listener(
