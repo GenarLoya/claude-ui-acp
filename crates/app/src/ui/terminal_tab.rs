@@ -1,6 +1,9 @@
 //! A shell in a center tab.
 
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use alacritty_terminal::{
     Term,
@@ -11,6 +14,7 @@ use alacritty_terminal::{
     term::{TermMode, cell::Flags},
     vte::ansi::{Color, CursorShape, NamedColor, Rgb},
 };
+use domain::{app_tool::Key, terminal::TerminalState};
 use futures::StreamExt as _;
 use gpui::{
     App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Font, Hsla,
@@ -48,13 +52,35 @@ pub fn bind_keys(cx: &mut App) {
     }
 }
 
-/// The tab's label changed.
+/// A terminal without output for this long, whose shell waits, is idle.
+const SETTLED: Duration = Duration::from_millis(500);
+
+/// The same where the platform does not tell whether a program runs.
+const SETTLED_BLIND: Duration = Duration::from_secs(2);
+
+/// A program can hide what is typed only after it wrote its question.
+const PASSWORD_CHECK: Duration = Duration::from_millis(200);
+
+/// Whether the shell waits for a command. `runs` is `None` where the platform
+/// does not tell whether a program runs.
+fn is_idle(runs: Option<bool>, quiet: Duration) -> bool {
+    match runs {
+        Some(runs) => !runs && quiet >= SETTLED,
+        None => quiet >= SETTLED_BLIND,
+    }
+}
+
+/// The tab's label changed, or whether it asks for a password.
 pub struct TerminalChanged;
 
 pub struct TerminalTab {
     pty: Result<Pty, SharedString>,
     label: SharedString,
     exited: bool,
+    /// When something was last written or typed.
+    last_change: Instant,
+    asks_for_password: bool,
+    password_check: Option<Task<()>>,
     font_size: Pixels,
     /// Where the grid was drawn, and the size of a cell.
     area: Option<(Bounds<Pixels>, gpui::Size<Pixels>)>,
@@ -94,8 +120,11 @@ impl TerminalTab {
                 let alive = this.update(cx, |this, cx| {
                     if event == Event::Exited && !this.exited {
                         this.exited = true;
+                        this.asks_for_password = false;
                         cx.emit(TerminalChanged);
                     }
+                    this.last_change = cx.background_executor().now();
+                    this.check_password_soon(cx);
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -107,6 +136,9 @@ impl TerminalTab {
             pty,
             label,
             exited: false,
+            last_change: cx.background_executor().now(),
+            asks_for_password: false,
+            password_check: None,
             font_size: px(font_size),
             area: None,
             wheel: 0.,
@@ -120,6 +152,90 @@ impl TerminalTab {
             format!("{} (ended)", self.label).into()
         } else {
             self.label.clone()
+        }
+    }
+
+    fn check_password_soon(&mut self, cx: &mut Context<Self>) {
+        if self.password_check.is_some() {
+            return;
+        }
+        self.password_check = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PASSWORD_CHECK).await;
+            // The terminal was closed if this fails.
+            let _ = this.update(cx, |this, cx| {
+                this.password_check = None;
+                let asks =
+                    !this.exited && (this.pty.as_ref()).is_ok_and(|pty| pty.asks_for_password());
+                if asks != this.asks_for_password {
+                    this.asks_for_password = asks;
+                    cx.emit(TerminalChanged);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub fn asks_for_password(&self) -> bool {
+        self.asks_for_password
+    }
+
+    pub fn state(&self, cx: &App) -> TerminalState {
+        let Some(pty) = self.pty.as_ref().ok().filter(|_| !self.exited) else {
+            return TerminalState::Ended;
+        };
+        if pty.asks_for_password() {
+            return TerminalState::WaitingForPassword;
+        }
+        let quiet = cx.background_executor().now() - self.last_change;
+        if is_idle(pty.runs_a_program(), quiet) {
+            TerminalState::Idle
+        } else {
+            TerminalState::Running
+        }
+    }
+
+    /// Whether a program runs that would read what is typed.
+    pub fn is_busy(&self) -> bool {
+        let pty = self.pty.as_ref().ok();
+        pty.is_some_and(|pty| pty.runs_a_program().unwrap_or(true))
+    }
+
+    /// The last lines as text, or why there are none.
+    pub fn last_lines(&self, count: usize) -> String {
+        match &self.pty {
+            Ok(pty) => pty.last_lines(count),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// Types a command for Claude and runs it.
+    pub fn run(&mut self, command: &str, cx: &mut Context<Self>) {
+        self.type_text(command.trim_end(), cx);
+        self.press(Key::Enter, cx);
+    }
+
+    /// Types text for Claude, without what would control the terminal.
+    pub fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let plain = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
+        self.insert(&text.chars().filter(plain).collect::<String>(), cx);
+    }
+
+    pub fn press(&mut self, key: Key, cx: &mut Context<Self>) {
+        let keystroke = Keystroke::parse(match key {
+            Key::Enter => "enter",
+            Key::Escape => "escape",
+            Key::Tab => "tab",
+            Key::Up => "up",
+            Key::Down => "down",
+            Key::Left => "left",
+            Key::Right => "right",
+            Key::CtrlC => "ctrl-c",
+            Key::CtrlD => "ctrl-d",
+        });
+        let app_cursor = (self.pty.as_ref())
+            .is_ok_and(|pty| pty.term().lock().mode().contains(TermMode::APP_CURSOR));
+        if let Some(bytes) = keystroke.ok().and_then(|it| key_bytes(&it, app_cursor)) {
+            self.send(bytes, cx);
         }
     }
 
@@ -157,6 +273,8 @@ impl TerminalTab {
         term.selection = None;
         drop(term);
         pty.write(bytes);
+        self.last_change = cx.background_executor().now();
+        self.check_password_soon(cx);
         cx.notify();
     }
 
@@ -190,10 +308,17 @@ impl TerminalTab {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.insert(&text, cx);
+        }
+    }
+
+    /// Sends a text as pasted.
+    fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
         let Ok(pty) = &self.pty else { return };
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        if text.is_empty() {
             return;
-        };
+        }
         let bracketed = pty.term().lock().mode().contains(TermMode::BRACKETED_PASTE);
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
         let text = if bracketed {
@@ -736,6 +861,17 @@ mod tests {
         let keystroke = Keystroke::parse(key).unwrap();
         let keystroke = &keystroke;
         key_bytes(keystroke, app_cursor).map(|bytes| String::from_utf8(bytes).unwrap())
+    }
+
+    #[test]
+    fn a_quiet_shell_is_idle() {
+        let short = Duration::from_millis(600);
+        assert!(is_idle(Some(false), short));
+        assert!(!is_idle(Some(false), Duration::from_millis(100)));
+        assert!(!is_idle(Some(true), Duration::from_mins(1)));
+        // Without knowing what runs, it takes longer to be sure.
+        assert!(!is_idle(None, short));
+        assert!(is_idle(None, Duration::from_secs(2)));
     }
 
     #[test]

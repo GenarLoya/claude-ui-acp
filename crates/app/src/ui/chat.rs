@@ -150,7 +150,10 @@ impl ChatView {
             SessionEvent::StateChanged | SessionEvent::Opened { .. } | SessionEvent::Broken => {
                 cx.notify()
             }
-            SessionEvent::TitleChanged | SessionEvent::Usage(_) | SessionEvent::Notice(_) => {}
+            SessionEvent::TitleChanged
+            | SessionEvent::Usage(_)
+            | SessionEvent::Notice(_)
+            | SessionEvent::AppCall { .. } => {}
         });
         let mut this = Self {
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),

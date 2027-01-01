@@ -12,6 +12,8 @@ use alacritty_terminal::{
     Term,
     event::{Event as AlacrittyEvent, EventListener, OnResize as _, WindowSize},
     event_loop::{EventLoop, EventLoopSender, Msg, Notifier},
+    grid::Dimensions as _,
+    index::{Column, Point},
     sync::FairMutex,
     term::{Config, test::TermSize},
     tty,
@@ -62,6 +64,11 @@ pub type Grid = Arc<FairMutex<Term<Listener>>>;
 pub struct Pty {
     term: Grid,
     notifier: Notifier,
+    /// The same terminal as the shell's.
+    #[cfg(unix)]
+    file: std::fs::File,
+    #[cfg(target_os = "linux")]
+    shell: u32,
 }
 
 /// The size of the grid, and of a cell in pixels.
@@ -123,6 +130,10 @@ pub fn start(
         listener.clone(),
     )));
     let pty = tty::new(&options, size.window(), 0)?;
+    #[cfg(unix)]
+    let file = pty.file().try_clone()?;
+    #[cfg(target_os = "linux")]
+    let shell = pty.child().id();
     let event_loop = EventLoop::new(term.clone(), listener.clone(), pty, true, false)?;
     let sender = event_loop.channel();
     let _ = listener.pty.set(event_loop.channel());
@@ -131,6 +142,10 @@ pub fn start(
         Pty {
             term,
             notifier: Notifier(sender),
+            #[cfg(unix)]
+            file,
+            #[cfg(target_os = "linux")]
+            shell,
         },
         receiver,
     ))
@@ -143,6 +158,43 @@ impl Pty {
 
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
         let _ = self.notifier.0.send(Msg::Input(bytes.into()));
+    }
+
+    /// Whether a program asks for a text that it does not show. Shells and
+    /// full-screen programs also hide what is typed, but read each key.
+    pub fn asks_for_password(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use rustix::termios::{LocalModes, tcgetattr};
+            tcgetattr(&self.file).is_ok_and(|terminal| {
+                let modes = terminal.local_modes;
+                modes.contains(LocalModes::ICANON) && !modes.contains(LocalModes::ECHO)
+            })
+        }
+        #[cfg(not(unix))]
+        false
+    }
+
+    /// Whether a program of the shell runs in the foreground. `None` where the
+    /// platform does not tell.
+    pub fn runs_a_program(&self) -> Option<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            let group = rustix::termios::tcgetpgrp(&self.file).ok()?;
+            Some(group.as_raw_nonzero().get().unsigned_abs() != self.shell)
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
+    /// The last lines with text, also those scrolled away.
+    pub fn last_lines(&self, count: usize) -> String {
+        let term = self.term.lock();
+        let start = Point::new(term.topmost_line(), Column(0));
+        let end = Point::new(term.bottommost_line(), term.last_column());
+        let text = term.bounds_to_string(start, end);
+        let lines: Vec<_> = text.trim_end().lines().map(str::trim_end).collect();
+        lines[lines.len().saturating_sub(count)..].join("\n")
     }
 
     pub fn resize(&mut self, size: Size) {
@@ -161,10 +213,7 @@ impl Drop for Pty {
 pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
-    use alacritty_terminal::{
-        grid::Dimensions as _,
-        index::{Column, Line},
-    };
+    use alacritty_terminal::index::Line;
 
     use super::*;
 
@@ -179,6 +228,51 @@ pub(crate) mod tests {
                 text.trim_end().to_owned()
             })
             .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn knows_what_the_shell_does() {
+        let size = Size {
+            columns: 80,
+            lines: 5,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let (pty, _events) = start(Some("/bin/bash --norc"), folder.path(), size).unwrap();
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() {
+                let screen = pty.last_lines(20);
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "{what}: {screen}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait("the prompt", &|| pty.last_lines(1).ends_with(['$', '#']));
+        assert_eq!(pty.runs_a_program(), Some(false));
+        assert!(!pty.asks_for_password(), "the shell reads keys");
+
+        pty.write(&b"sleep 30\r"[..]);
+        wait("sleep", &|| pty.runs_a_program() == Some(true));
+        assert!(!pty.asks_for_password());
+        pty.write(&b"\x03"[..]);
+        wait("the end", &|| pty.runs_a_program() == Some(false));
+
+        // `stty` as sudo does it.
+        pty.write(&b"sh -c 'stty -echo; read secret; stty echo; echo got it'\r"[..]);
+        wait("the question", &|| pty.asks_for_password());
+        pty.write(&b"hunter2\r"[..]);
+        wait("the answer", &|| pty.last_lines(5).contains("\ngot it"));
+        assert!(!pty.last_lines(100).contains("hunter2"));
+
+        pty.write(&b"seq 1 50\r"[..]);
+        wait("all lines", &|| pty.last_lines(100).contains("\n50\n"));
+        assert!(pty.last_lines(100).contains("\n1\n2\n"), "scrolled away");
+        assert_eq!(pty.last_lines(3).lines().count(), 3);
     }
 
     #[test]

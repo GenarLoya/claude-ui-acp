@@ -760,6 +760,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "board"
+version = "0.0.2"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "gpui",
+ "gpui-base",
+ "image",
+ "parking_lot",
+ "perfect_freehand",
+ "resvg",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "thiserror 2.0.21",
+ "tiny-skia",
+ "usvg",
+ "uuid",
+]
+
+[[package]]
 name = "borsh"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1036,6 +1057,7 @@ dependencies = [
  "agent-client-protocol",
  "alacritty_terminal",
  "base64 0.22.1",
+ "board",
  "chrono",
  "dirs",
  "domain",
@@ -1050,6 +1072,7 @@ dependencies = [
  "notify 8.2.2",
  "notify-rust",
  "nucleo-matcher",
+ "rustix",
  "serde",
  "serde_json",
  "similar",
@@ -4885,6 +4908,12 @@ dependencies = [
  "perf-event-data",
  "perf-event-open-sys2",
 ]
+
+[[package]]
+name = "perfect_freehand"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9fa6a5c34a2260773ed097c04182ceb594bb46178200d07b46cd16ac3ca4b0d"
 
 [[package]]
 name = "phf"

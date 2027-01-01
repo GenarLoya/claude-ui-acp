@@ -17,6 +17,25 @@ cargo test -p claude-ui     # UI and adapter tests, without opening windows or u
 cargo test -p claude-ui --test acp_adapter -- --ignored   # two short turns with the real adapter
 ```
 
+## What Claude can do in the app
+
+Each chat gets tools of the app, besides the ones of Claude Code. Ask for what you want in plain words, such as "run the update in a terminal" or "draw the architecture on a board".
+
+| What | Tools |
+| --- | --- |
+| Terminals | `list_terminals`, `read_terminal`, `run_in_terminal`, `write_terminal`, `close_terminal` |
+| Chats | `list_chats`, `read_chat`, `open_chat`, `send_to_chat`, `stop_chat` |
+| Boards | `read_board`, `draw_on_board` |
+| The app | `get_app_context`, `notify_user`, `rename_chat` |
+
+- **Permissions**: looking, notifying and renaming its own chat never ask. The rest follows the permission mode of the chat, so a chat that allows everything runs commands in terminals without a question.
+- **Terminals**: a chat reaches the ones that it opened, and the ones of its project or bot that you share from the menu of their tab. Their tabs have a mark.
+- **Passwords**: when `sudo` or another program asks for one, the app tells you and only you can type it. Claude never gets what you type there. Windows does not let the app know that a password is asked.
+- **Chats**: at most five chats that Claude opened work at the same time. Only you answer what they ask.
+- **Boards**: `.excalidraw` files open as boards, which you and Claude draw on together. "New board" in the command palette makes one. They save on their own and also open in excalidraw.com. Curved arrows show as straight lines.
+
+The switch for these tools is on the Claude Code page of the settings, and applies to chats that start after a change.
+
 ## Install
 
 Each [release](https://github.com/GenarLoya/claude-ui-acp/releases) has the installers. The app also needs `git`, Node.js and Claude Code, as above.

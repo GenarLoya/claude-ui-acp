@@ -45,7 +45,7 @@ const MAX_SESSIONS: usize = 6;
 pub(super) struct SessionRow {
     pub(super) id: String,
     title: String,
-    last_activity: Option<DateTime<Utc>>,
+    pub(super) last_activity: Option<DateTime<Utc>>,
     state: SessionState,
     unseen: Unseen,
     /// A bot's home chat.

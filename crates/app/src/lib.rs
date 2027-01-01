@@ -5,4 +5,5 @@ pub mod appearance;
 pub mod assets;
 pub mod claude;
 pub mod session;
+pub mod sketch;
 pub mod ui;

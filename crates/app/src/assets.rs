@@ -18,6 +18,7 @@ pub fn use_mono_font(cx: &mut App) {
     cx.text_system()
         .add_fonts(fonts.map(Cow::Borrowed).to_vec())
         .expect("the embedded fonts are valid");
+    board::ui::fonts::register_hand_drawn_fonts(cx);
     // Through `update`, so the text views and editors get the font too.
     Theme::update(cx, |theme| theme.mono_font_family = MONO_FONT.into());
 }
@@ -66,6 +67,7 @@ gpui_kit_assets::icon_assets!(
         GitBranch,
         GitMerge,
         House,
+        KeyRound,
         ListEnd,
         MessageSquare,
         PanelRight,
@@ -87,7 +89,10 @@ impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         match ExtraIcons.load(path)? {
             Some(icon) => Ok(Some(icon)),
-            None => gpui_kit_assets::Assets.load(path),
+            None => match board::ui::icons::load(path) {
+                Some(icon) => Ok(Some(Cow::Borrowed(icon))),
+                None => gpui_kit_assets::Assets.load(path),
+            },
         }
     }
 

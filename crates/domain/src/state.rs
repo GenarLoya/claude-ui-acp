@@ -88,6 +88,16 @@ pub enum Owner {
     Bot(String),
 }
 
+impl Owner {
+    /// The space with its tabs.
+    pub fn space(&self) -> Space {
+        match self {
+            Self::Project(path) => Space::Project(path.clone()),
+            Self::Bot(id) => Space::Bot(id.clone()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -96,6 +106,10 @@ pub struct Settings {
     pub notify_needs_you: bool,
     pub notify_done: bool,
     pub notify_failed: bool,
+    /// Whether Claude can send notifications of its own.
+    pub notify_claude: bool,
+    /// Whether Claude can use the app: its terminals, chats and boards.
+    pub app_tools: bool,
     pub appearance: Appearance,
     /// The Claude accounts besides the one Claude Code uses on its own.
     pub accounts: Vec<Account>,
@@ -128,6 +142,8 @@ impl Default for Settings {
             notify_needs_you: true,
             notify_done: true,
             notify_failed: true,
+            notify_claude: true,
+            app_tools: true,
             appearance: Appearance::default(),
             accounts: Vec::new(),
             default_account: None,
@@ -564,6 +580,15 @@ impl Layout {
         self.active_tab = Some(index);
     }
 
+    /// Adds `tab` to `space` without showing or activating it.
+    pub fn open_behind(&mut self, space: Space, tab: Tab) {
+        if self.space().as_ref() != Some(&space) {
+            self.hide(space, tab, false);
+        } else if !self.tabs.contains(&tab) {
+            self.tabs.push(tab);
+        }
+    }
+
     pub fn activate_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.active_tab = Some(index);
@@ -943,6 +968,26 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_opens_behind_in_any_space() {
+        let mut layout = Layout {
+            project: Some("/p".into()),
+            ..layout([chat("a")], 0)
+        };
+        layout.open_behind(Space::Project("/p".into()), chat("b"));
+        layout.open_behind(Space::Project("/p".into()), chat("b"));
+        assert_eq!((layout.tabs.len(), layout.active_tab), (2, Some(0)));
+
+        let terminal = Tab::Terminal {
+            folder: "/other".into(),
+            id: 1,
+        };
+        layout.open_behind(Space::Bot("bot".into()), terminal.clone());
+        assert_eq!((layout.tabs.len(), layout.active_tab), (2, Some(0)));
+        layout.show_space(Space::Bot("bot".into()));
+        assert_eq!(layout.tabs, [terminal]);
+    }
+
+    #[test]
     fn closing_keeps_a_sensible_active_tab() {
         for (active, closed, expected) in [(2, 0, 1), (0, 2, 0), (1, 1, 1), (2, 2, 1)] {
             let mut layout = layout([file("a"), file("b"), file("c")], active);
@@ -1177,5 +1222,6 @@ mod tests {
         assert!(!state.settings.notify_done);
         assert_eq!(state.settings.terminal, TerminalSettings::default());
         assert_eq!(state.settings.auto_save, AutoSave::Off);
+        assert!(state.settings.app_tools && state.settings.notify_claude);
     }
 }

@@ -1,0 +1,26 @@
+[package]
+name = "board"
+description = "Drawing boards in the style of Excalidraw"
+edition.workspace = true
+version.workspace = true
+license = "Apache-2.0 AND MIT AND OFL-1.1"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+gpui = "0.3"
+gpui-base = "1.0"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "pnm", "tiff", "webp"] }
+parking_lot = "0.12"
+perfect_freehand = "0.1.1"
+resvg = "0.49"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smallvec = "1"
+thiserror = "2"
+tiny-skia = "0.12"
+usvg = "0.49"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+gpui = { version = "0.3", features = ["test-support"] }

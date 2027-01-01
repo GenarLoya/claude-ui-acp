@@ -125,6 +125,32 @@ pub fn list_folder(folder: &Path, show_ignored: bool) -> io::Result<Vec<Entry>> 
     Ok(entries)
 }
 
+/// Writes `text` to a new file that then takes the place of `path`, so that the file is
+/// never there in part. Makes the folder if it is missing.
+pub fn replace_file(path: &Path, text: &str) -> io::Result<()> {
+    // A link stays one.
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(folder)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let new = folder.join(format!(".{name}.{}.tmp", std::process::id()));
+    let written = fs::write(&new, text).and_then(|()| {
+        if let Ok(old) = fs::metadata(&path) {
+            // A file that the user protected is not replaced.
+            if old.permissions().readonly() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            fs::set_permissions(&new, old.permissions())?;
+        }
+        fs::rename(&new, &path)
+    });
+    if written.is_err() {
+        // It may not even be there.
+        let _ = fs::remove_file(&new);
+    }
+    written
+}
+
 /// Larger files are not opened in the editor.
 pub const MAX_TEXT_BYTES: u64 = 5 * 1024 * 1024;
 

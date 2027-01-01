@@ -10,11 +10,12 @@ license.workspace = true
 alacritty_terminal = "0.26"
 # Already built for gpui; turns copied BMP pictures into PNG.
 image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
-agent-client-protocol = { version = "5.9", features = ["process", "unstable_session_fork"] }
+agent-client-protocol = { version = "5.9", features = ["process", "unstable_mcp_over_acp", "unstable_session_fork"] }
 chrono = "0.4"
 dirs = "6"
 domain = { path = "../domain" }
 base64 = "0.22"
+board = { path = "../board" }
 futures = "0.3"
 gpui = "0.3"
 gpui-component = { version = "1.0", features = [
@@ -41,6 +42,10 @@ nucleo-matcher = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 similar = "2.7"
+
+[target.'cfg(unix)'.dependencies]
+# Tells what runs in a terminal, and if it asks for a password.
+rustix = { version = "1", features = ["termios"] }
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.7"

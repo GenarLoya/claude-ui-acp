@@ -82,7 +82,7 @@ pub struct ContextUse {
 impl ContextUse {
     /// `None` when the size is unknown.
     pub fn percent(self) -> Option<f64> {
-        (self.size > 0).then(|| self.used as f64 * 100.0 / self.size as f64)
+        (self.size > 0).then_some(self.used as f64 * 100.0 / self.size as f64)
     }
 
     pub fn is_nearly_full(self) -> bool {

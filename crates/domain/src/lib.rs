@@ -1,6 +1,7 @@
 //! Pure domain rules for Claude UI. No GPUI, no I/O beyond what a module documents.
 
 pub mod account;
+pub mod app_tool;
 pub mod attention;
 pub mod bot;
 pub mod chat;

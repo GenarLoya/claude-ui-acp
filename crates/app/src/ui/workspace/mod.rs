@@ -1,5 +1,6 @@
 //! The main window: left sidebar, center tabs, right panel and status bar.
 
+mod agent_tools;
 mod attention;
 mod dialogs;
 mod motion;
@@ -21,6 +22,7 @@ use domain::{
     attention::Unseen,
     options::SessionOption,
     state::{self, AppState, LeftTab, Owner, Section, ThemeChoice},
+    terminal::Access,
     usage::UsageWindow,
 };
 use gpui::{
@@ -37,6 +39,7 @@ use gpui_component::{
 
 use super::{
     agents_panel::AgentsPanel,
+    board_tab::BoardTab,
     chat::ChatView,
     command_palette::CommandPalette,
     diff_tab::DiffTab,
@@ -68,7 +71,8 @@ actions!(
         ToggleCommandPalette,
         SwitchTab,
         SwitchTabBack,
-        NewTerminal
+        NewTerminal,
+        NewBoard
     ]
 );
 
@@ -141,13 +145,26 @@ struct OpenChat {
     unseen: Unseen,
     /// A copy of another session, which is stored from the start.
     forked: bool,
+    /// Claude opened it from another chat.
+    opened_by_agent: bool,
     /// The folder of the Claude account it runs in. `None` is Claude Code's own.
     account: Option<PathBuf>,
     _subscriptions: [Subscription; 2],
 }
 
+struct OpenTerminal {
+    view: Entity<TerminalTab>,
+    access: Access,
+    _subscription: Subscription,
+}
+
 struct OpenFile {
     view: Entity<FileTab>,
+    _subscription: Subscription,
+}
+
+struct OpenBoard {
+    view: Entity<BoardTab>,
     _subscription: Subscription,
 }
 
@@ -158,10 +175,12 @@ pub struct Workspace {
     /// How many chats were started in this run.
     started: usize,
     files: HashMap<PathBuf, OpenFile>,
+    /// The files that show as boards, which are not in `files`.
+    boards: HashMap<PathBuf, OpenBoard>,
     /// By project, path and whether it shows the staged changes.
     diffs: HashMap<(PathBuf, PathBuf, bool), Entity<DiffTab>>,
     /// By the id in their tab.
-    terminals: HashMap<u64, (Entity<TerminalTab>, Subscription)>,
+    terminals: HashMap<u64, OpenTerminal>,
     /// How many terminals were opened in this run.
     terminals_started: u64,
     /// Claude Code's own history of each project and bot folder.
@@ -274,6 +293,7 @@ impl Workspace {
             chats: Vec::new(),
             started: 0,
             files: HashMap::new(),
+            boards: HashMap::new(),
             diffs: HashMap::new(),
             terminals: HashMap::new(),
             terminals_started: 0,
@@ -381,6 +401,7 @@ impl Workspace {
             adapter: self.state.settings.adapter_path.clone(),
             account: self.state.account().map(|account| account.folder.clone()),
             folders: self.state.folders(owner).to_vec(),
+            app_tools: self.state.settings.app_tools,
         }
     }
 
@@ -526,6 +547,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Save, window, cx| {
                 if let Some(file) = this.active_file() {
                     file.update(cx, |file, cx| file.save(window, cx));
+                } else if let Some(board) = this.active_board() {
+                    board.update(cx, |board, cx| board.save(cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenQuickly, window, cx| {
@@ -540,6 +563,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewTerminal, window, cx| {
                 this.new_terminal(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &NewBoard, window, cx| this.new_board(window, cx)))
             .on_modifiers_changed(cx.listener(Self::tab_switcher_modifiers))
             .capture_key_down(cx.listener(|this, event, _, cx| this.tab_switcher_key(event, cx)))
             .relative()

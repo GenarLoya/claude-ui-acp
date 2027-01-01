@@ -1,5 +1,6 @@
 mod agents_panel;
 mod avatar;
+mod board_tab;
 mod bot_form;
 pub mod chat;
 pub mod command_palette;

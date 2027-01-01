@@ -10,6 +10,7 @@ use std::{
 use agent_client_protocol::AcpAgentConfig;
 use chrono::{DateTime, Utc};
 use domain::{
+    app_tool::{AppCall, AppResult},
     chat::{Chat, Entry, Message, SessionState, TurnEnd, Update},
     command::SlashCommand,
     form::FormAnswer,
@@ -37,6 +38,11 @@ pub enum SessionEvent {
     TitleChanged,
     /// [`Session::phase`] is no longer [`Phase::Open`] or will never be.
     Broken,
+    /// Claude calls one of the app's tools; see [`Session::answer_app`].
+    AppCall {
+        id: String,
+        call: AppCall,
+    },
     Usage(Vec<UsageWindow>),
     /// Something failed that the session survives.
     Notice(String),
@@ -88,10 +94,11 @@ impl Session {
         cwd: PathBuf,
         folders: Vec<PathBuf>,
         start: Start,
+        app_tools: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let (commands, events, process) =
-            open_session(adapter, cwd.clone(), folders.clone(), start);
+            open_session(adapter, cwd.clone(), folders.clone(), start, app_tools);
         let mut session = Self::new(cwd, folders, commands, events, cx);
         session.process = Some(cx.background_spawn(process));
         session
@@ -142,10 +149,11 @@ impl Session {
         adapter: AcpAgentConfig,
         folders: Vec<PathBuf>,
         start: Start,
+        app_tools: bool,
         cx: &mut Context<Self>,
     ) {
         let (commands, events, process) =
-            open_session(adapter, self.cwd.clone(), folders.clone(), start);
+            open_session(adapter, self.cwd.clone(), folders.clone(), start, app_tools);
         self.folders = folders;
         self.attach(commands, events, cx);
         self.process = Some(cx.background_spawn(process));
@@ -305,6 +313,11 @@ impl Session {
         self.send(Command::Rename(title));
     }
 
+    /// Gives Claude the result of its call `id`.
+    pub fn answer_app(&self, id: String, result: AppResult) {
+        self.send(Command::AnswerApp { id, result });
+    }
+
     /// Answers the permission request `id` with one of its options.
     pub fn answer(&self, id: String, option: String) {
         self.send(Command::Answer { id, option });
@@ -355,6 +368,7 @@ impl Session {
                 cx.notify();
             }
             Event::Chat(update) => self.apply(update, cx),
+            Event::AppCall { id, call } => cx.emit(SessionEvent::AppCall { id, call }),
             Event::Usage(windows) => cx.emit(SessionEvent::Usage(windows)),
             Event::Title(title) => {
                 self.title = Some(title).filter(|title| !title.trim().is_empty());

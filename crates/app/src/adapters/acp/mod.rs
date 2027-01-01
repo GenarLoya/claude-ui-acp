@@ -1,5 +1,6 @@
 //! Runs one Claude Code session over ACP, in its own adapter process.
 
+pub mod app_tools;
 mod discovery;
 pub(crate) mod translate;
 
@@ -23,17 +24,18 @@ use agent_client_protocol::{
             CompactionCapabilities, CreateElicitationRequest, CreateElicitationResponse,
             DeleteSessionRequest, ElicitationCapabilities, ElicitationFormCapabilities,
             FileSystemCapabilities, ForkSessionRequest, Implementation, InitializeRequest,
-            InitializeResponse, ListSessionsRequest, LoadSessionRequest, Meta, NewSessionRequest,
-            NoticeCapabilities, PromptRequest, ReadTextFileRequest, ReadTextFileResponse,
-            RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-            ResumeSessionRequest, SelectedPermissionOutcome, SessionId,
-            SetSessionConfigOptionRequest, SetSessionTitleRequest, SystemPrompt,
-            WriteTextFileRequest, WriteTextFileResponse,
+            InitializeResponse, ListSessionsRequest, LoadSessionRequest, MessageMcpRequest,
+            MessageMcpResponse, Meta, NewSessionRequest, NoticeCapabilities, PromptRequest,
+            ReadTextFileRequest, ReadTextFileResponse, RequestPermissionOutcome,
+            RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
+            SelectedPermissionOutcome, SessionId, SetSessionConfigOptionRequest,
+            SetSessionTitleRequest, SystemPrompt, WriteTextFileRequest, WriteTextFileResponse,
         },
     },
 };
 use chrono::{DateTime, Utc};
 use domain::{
+    app_tool::{AppCall, AppResult},
     chat::{Message, Update},
     command::SlashCommand,
     form::FormAnswer,
@@ -69,6 +71,11 @@ pub enum Command {
     AnswerForm {
         id: String,
         answer: FormAnswer,
+    },
+    /// Answers the call `id` of one of the app's tools.
+    AnswerApp {
+        id: String,
+        result: AppResult,
     },
     /// Gives the session another title.
     Rename(String),
@@ -155,6 +162,11 @@ pub enum Event {
     },
     Title(String),
     Chat(Update),
+    /// Claude calls one of the app's tools.
+    AppCall {
+        id: String,
+        call: AppCall,
+    },
     Usage(Vec<UsageWindow>),
     /// Every option of the session, with its active choice.
     Options(Vec<SessionOption>),
@@ -190,6 +202,8 @@ impl fmt::Display for Failure {
 
 /// Opens a session in `cwd`.
 ///
+/// `app_tools` lets Claude use the app, if the adapter supports it.
+///
 /// The returned future runs the session: spawn it on an executor. It ends when
 /// the command sender is dropped or after [`Event::Failed`]. Ending or dropping
 /// it stops the adapter process.
@@ -198,6 +212,7 @@ pub fn open_session(
     cwd: PathBuf,
     folders: Vec<PathBuf>,
     start: Start,
+    app_tools: bool,
 ) -> (
     UnboundedSender<Command>,
     UnboundedReceiver<Event>,
@@ -208,7 +223,17 @@ pub fn open_session(
     (
         command_sender,
         events,
-        run(adapter, cwd, folders, start, commands, Events(event_sender)),
+        run(
+            adapter,
+            Place {
+                cwd,
+                folders,
+                app_tools,
+            },
+            start,
+            commands,
+            Events(event_sender),
+        ),
     )
 }
 
@@ -265,7 +290,7 @@ where
         .v1()
         .name("claude-ui")
         .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
-            let features = initialize(&cx).await?;
+            let features = translate::features(&initialize(&cx).await?);
             ask(cx, features).await
         })
         .await
@@ -306,10 +331,16 @@ fn watched_agent(adapter: AcpAgentConfig) -> (AcpAgent, StderrTail) {
     (agent, stderr)
 }
 
-async fn run(
-    adapter: AcpAgentConfig,
+/// Where a session runs, and what it reaches from there.
+struct Place {
     cwd: PathBuf,
     folders: Vec<PathBuf>,
+    app_tools: bool,
+}
+
+async fn run(
+    adapter: AcpAgentConfig,
+    place: Place,
     start: Start,
     commands: UnboundedReceiver<Command>,
     events: Events,
@@ -351,6 +382,22 @@ async fn run(
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
+            {
+                let (requests, events) = (requests.clone(), events.clone());
+                async move |request: MessageMcpRequest, responder, _cx| match app_tools::read(
+                    request,
+                ) {
+                    app_tools::Asked::Answer(answer) => responder.respond(answer),
+                    app_tools::Asked::Call(call) => {
+                        let id = requests.add(Open::App(responder));
+                        events.send(Event::AppCall { id, call });
+                        Ok(())
+                    }
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
             async move |request: ReadTextFileRequest, responder, _cx| {
                 responder.respond_with_result(
                     read_text(&request.path, request.line, request.limit)
@@ -385,7 +432,7 @@ async fn run(
         .connect_with(agent, {
             let events = events.clone();
             async move |cx: ConnectionTo<Agent>| {
-                serve(cx, cwd, folders, start, commands, requests, events).await
+                serve(cx, place, start, commands, requests, events).await
             }
         })
         .await;
@@ -429,7 +476,7 @@ pub fn client_capabilities() -> ClientCapabilities {
         )]))
 }
 
-async fn initialize(cx: &ConnectionTo<Agent>) -> Result<Features, Error> {
+async fn initialize(cx: &ConnectionTo<Agent>) -> Result<InitializeResponse, Error> {
     let initialized = cx
         .send_request(
             InitializeRequest::new(ProtocolVersion::V1)
@@ -439,27 +486,34 @@ async fn initialize(cx: &ConnectionTo<Agent>) -> Result<Features, Error> {
         .block_task()
         .await?;
     check_version(&initialized)?;
-    Ok(translate::features(&initialized))
+    Ok(initialized)
 }
 
 /// Opens the session, then carries out commands until their sender is dropped.
 async fn serve(
     cx: ConnectionTo<Agent>,
-    cwd: PathBuf,
-    folders: Vec<PathBuf>,
+    place: Place,
     start: Start,
     mut commands: UnboundedReceiver<Command>,
     requests: Requests,
     events: Events,
 ) -> Result<(), Error> {
-    let features = initialize(&cx).await?;
-    events.send(Event::Features(features));
+    let initialized = initialize(&cx).await?;
+    events.send(Event::Features(translate::features(&initialized)));
+    let Place {
+        cwd,
+        folders,
+        app_tools,
+    } = place;
+    let app_tools::Offer { servers, meta } = app_tools::offer(&initialized, app_tools);
 
     let prompt = |role: Option<String>| role.map(|role| SystemPrompt::new(vec![role.into()]));
     let (session, options, model) = match start {
         Start::New { role, model } => {
             let request = NewSessionRequest::new(cwd)
                 .additional_directories(folders)
+                .mcp_servers(servers.clone())
+                .meta(meta.clone())
                 .system_prompt(prompt(role));
             let opened = cx.send_request(request).block_task().await?;
             (opened.session_id, opened.config_options, model)
@@ -468,6 +522,8 @@ async fn serve(
             let session = SessionId::new(session_id);
             let request = LoadSessionRequest::new(session.clone(), cwd)
                 .additional_directories(folders)
+                .mcp_servers(servers.clone())
+                .meta(meta.clone())
                 .system_prompt(prompt(role));
             let opened = cx.send_request(request).block_task().await?;
             (session, opened.config_options, None)
@@ -476,6 +532,8 @@ async fn serve(
             let session = SessionId::new(session_id);
             let request = ResumeSessionRequest::new(session.clone(), cwd)
                 .additional_directories(folders)
+                .mcp_servers(servers.clone())
+                .meta(meta.clone())
                 .system_prompt(prompt(role));
             let opened = cx.send_request(request).block_task().await?;
             (session, opened.config_options, None)
@@ -484,11 +542,15 @@ async fn serve(
             let role = prompt(role);
             let request = ForkSessionRequest::new(session_id, cwd.clone())
                 .additional_directories(folders.clone())
+                .mcp_servers(servers.clone())
+                .meta(meta.clone())
                 .system_prompt(role.clone());
             let session = cx.send_request(request).block_task().await?.session_id;
             // A fork answers without its chat, and a load sends it.
             let request = LoadSessionRequest::new(session.clone(), cwd)
                 .additional_directories(folders)
+                .mcp_servers(servers.clone())
+                .meta(meta.clone())
                 .system_prompt(role);
             let opened = cx.send_request(request).block_task().await?;
             (session, opened.config_options, None)
@@ -559,6 +621,7 @@ async fn serve(
                     events.chat(Update::FormAnswered { id, answer });
                 }
             }
+            Some(Command::AnswerApp { id, result }) => requests.answer_app(&id, result)?,
             Some(Command::Rename(title)) => rename(&cx, session, title, events)?,
             Some(Command::SetOption { option, value }) => {
                 set_option(&cx, session, option, &value, events)?;
@@ -732,6 +795,8 @@ struct Waiting {
 enum Open {
     Permission(Responder<RequestPermissionResponse>),
     Form(Responder<CreateElicitationResponse>),
+    /// A call of one of the app's tools, which the app always answers.
+    App(Responder<MessageMcpResponse>),
 }
 
 impl Requests {
@@ -778,15 +843,27 @@ impl Requests {
         Ok(true)
     }
 
+    /// Does nothing if the call no longer waits.
+    fn answer_app(&self, id: &str, result: AppResult) -> Result<(), Error> {
+        match self.take(id, |it| matches!(it, Open::App(_))) {
+            Some(Open::App(responder)) => responder.respond(app_tools::result(result)),
+            _ => Ok(()),
+        }
+    }
+
     fn take(&self, id: &str, is_kind: impl Fn(&Open) -> bool) -> Option<Open> {
         let mut waiting = self.lock();
         waiting.open.get(id).filter(|open| is_kind(open))?;
         waiting.open.remove(id)
     }
 
+    /// Cancels what waits for the user. A subagent in the background can still
+    /// wait for a tool of the app.
     fn cancel_all(&self) -> Result<(), Error> {
-        let open = std::mem::take(&mut self.lock().open);
-        for request in open.into_values() {
+        let open: Vec<_> = (self.lock().open)
+            .extract_if(|_, request| !matches!(request, Open::App(_)))
+            .collect();
+        for (_, request) in open {
             match request {
                 Open::Permission(responder) => responder.respond(
                     RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled),
@@ -794,6 +871,7 @@ impl Requests {
                 Open::Form(responder) => {
                     responder.respond(translate::form_response(&FormAnswer::Cancelled))?;
                 }
+                Open::App(_) => {}
             }
         }
         Ok(())
@@ -836,6 +914,7 @@ mod tests {
                 role: None,
                 model: None,
             },
+            true,
         );
         futures::executor::block_on(async { futures::join!(session, events.collect()).1 })
     }
@@ -987,7 +1066,7 @@ mod tests {
             log = log.display(),
         ));
         let (commands, mut events, session) =
-            open_session(adapter, "/work".into(), Vec::new(), start);
+            open_session(adapter, "/work".into(), Vec::new(), start, true);
         let mut seen = Vec::new();
         let mut commands = Some(commands);
         let follow = async {
@@ -1232,6 +1311,152 @@ mod tests {
         assert!(events.contains(&Event::Opened {
             session_id: "old".into()
         }));
+    }
+
+    #[cfg(unix)]
+    const APP_TOOLS: &str = r#"{"mcpCapabilities":{"acp":true}}"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn offers_the_app_tools_in_every_start() {
+        let until_open = |event: &Event, commands: &UnboundedSender<Command>| {
+            if opened(event) {
+                commands
+                    .unbounded_send(Command::Rename("N".into()))
+                    .unwrap();
+            }
+        };
+        let end = r#"next; answer 1; next; answer '{"title":"N"}'"#;
+        let open = format!("next; answer '{{\"sessionId\":\"s\"}}'; {end}");
+        let fork = format!("next; answer '{{\"sessionId\":\"s\"}}'; {open}");
+        let (session_id, role) = (|| "old".to_owned(), None);
+        let starts = [
+            (new(), vec!["session/new"], &open),
+            (
+                Start::Resume {
+                    session_id: session_id(),
+                    role: role.clone(),
+                },
+                vec!["session/load"],
+                &open,
+            ),
+            (
+                Start::Reconnect {
+                    session_id: session_id(),
+                    role: role.clone(),
+                },
+                vec!["session/resume"],
+                &open,
+            ),
+            (
+                Start::Fork {
+                    session_id: session_id(),
+                    role,
+                },
+                vec!["session/fork", "session/load"],
+                &fork,
+            ),
+        ];
+        for (start, methods, rest) in starts {
+            let (_, read) = talk(APP_TOOLS, rest, start.clone(), until_open);
+            for (request, method) in read[1..].iter().zip(&methods) {
+                assert_eq!(request["method"], *method);
+                let server = &request["params"]["mcpServers"][0];
+                assert_eq!(
+                    (&server["type"], &server["name"]),
+                    (&json!("acp"), &json!("claude-ui"))
+                );
+                let allowed = &request["params"]["_meta"]["claudeCode"]["options"]["allowedTools"];
+                let allowed = allowed.as_array().unwrap();
+                assert!(allowed.contains(&json!("mcp__claude-ui__list_terminals")));
+                assert!(!allowed.contains(&json!("mcp__claude-ui__run_in_terminal")));
+            }
+            // An adapter that cannot reach them gets none.
+            let (_, read) = talk("{}", rest, start, until_open);
+            for request in &read[1..=methods.len()] {
+                assert!(
+                    !request.to_string().contains("claude-ui-tools"),
+                    "{request}"
+                );
+                assert!(request["params"]["_meta"].is_null());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn answers_calls_of_app_tools_also_after_the_turn() {
+        let ask = r#"
+            ask() { say "{\"jsonrpc\":\"2.0\",\"id\":\"$1\",\"method\":\"mcp/message\",\"params\":{\"serverId\":\"claude-ui-tools\",\"requestId\":\"r$1\",\"method\":\"$2\",\"params\":$3}}"; }
+        "#;
+        let rest = format!(
+            r#"{ask} {OPEN} answer 1; next; prompt=$id
+            ask m1 server/discover '{{}}'; next
+            ask m2 tools/list '{{}}'; next
+            ask m3 tools/call '{{"name":"nothing"}}'; next
+            ask m4 tools/call '{{"name":"rename_chat","arguments":{{}}}}'; next
+            ask m5 tools/call '{{"name":"list_chats","arguments":{{}}}}'; next
+            ask m6 tools/call '{{"name":"list_terminals"}}'
+            id=$prompt; answer '{{"stopReason":"end_turn"}}'; next"#
+        );
+        let mut late = None;
+        let (events, read) = talk(APP_TOOLS, &rest, new(), |event, commands| {
+            let command = match event {
+                Event::Opened { .. } => Command::Prompt("go".into()),
+                Event::AppCall { id, call } if *call == AppCall::ListChats {} => {
+                    Command::AnswerApp {
+                        id: id.clone(),
+                        result: AppResult {
+                            text: "none".into(),
+                            picture: Some(b"png".to_vec()),
+                            failed: false,
+                        },
+                    }
+                }
+                Event::AppCall { id, .. } => {
+                    late = Some(id.clone());
+                    return;
+                }
+                Event::Chat(Update::TurnEnded(_)) => Command::AnswerApp {
+                    id: late.take().unwrap(),
+                    result: AppResult::failed("gone"),
+                },
+                _ => return,
+            };
+            commands.unbounded_send(command).unwrap();
+        });
+        let calls = (events.iter()).filter(|event| matches!(event, Event::AppCall { .. }));
+        assert_eq!(
+            calls.count(),
+            2,
+            "calls that cannot be read do not reach the app"
+        );
+        let answer = |id: &str| read.iter().find(|line| line["id"] == id).unwrap();
+        let versions = &answer("m1")["result"]["result"]["supportedVersions"];
+        assert_eq!(*versions, json!(["2026-07-28"]), "{}", answer("m1"));
+        let tools = answer("m2")["result"]["result"]["tools"]
+            .as_array()
+            .unwrap();
+        assert_eq!(tools.len(), 15);
+        assert!(answer("m3").to_string().contains("There is no such tool"));
+        let wrong = &answer("m4")["result"]["result"];
+        assert_eq!(wrong["isError"], true);
+        assert!(
+            wrong["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("title")
+        );
+        let done = &answer("m5")["result"]["result"];
+        assert_eq!(
+            (&done["isError"], &done["content"][0]["text"]),
+            (&json!(false), &json!("none"))
+        );
+        assert_eq!(done["content"][1]["data"], "cG5n");
+        assert_eq!(
+            answer("m6")["result"]["result"]["content"][0]["text"],
+            "gone"
+        );
     }
 
     #[cfg(unix)]

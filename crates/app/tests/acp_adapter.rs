@@ -37,6 +37,7 @@ impl Watched {
             | Event::Mode(_)
             | Event::Commands(_)
             | Event::Context(_)
+            | Event::AppCall { .. }
             | Event::AgentNotice(_) => {}
         }
         event
@@ -70,6 +71,7 @@ fn switches_the_model_asks_permission_steers_and_stops() {
             role: None,
             model: None,
         },
+        false,
     );
     let send = move |command| commands.unbounded_send(command).unwrap();
 

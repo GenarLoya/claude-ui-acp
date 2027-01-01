@@ -74,7 +74,7 @@ impl Workspace {
         }
     }
 
-    fn is_archived(&self, path: &Path, id: &str) -> bool {
+    pub(super) fn is_archived(&self, path: &Path, id: &str) -> bool {
         let project = self.state.projects.iter().find(|it| it.path == path);
         project.is_some_and(|project| project.is_archived(id))
     }

@@ -487,6 +487,28 @@ impl SettingsView {
                          keep the one that they started with.",
                     ),
             )
+            .child(
+                div().debug_selector(|| "app-tools".into()).pt_4().child(
+                    Switch::new("app-tools")
+                        .checked(self.settings.app_tools)
+                        .label("Let Claude use the app")
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.settings.app_tools = *checked;
+                            this.changed(cx);
+                        })),
+                ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "Claude can open terminals, chats and boards here. Its commands in a \
+                         terminal have all your rights, and the mode of the chat decides if they \
+                         ask first. sudo asks you for the password, but remembers it for some \
+                         minutes in the same terminal. New chats follow a change.",
+                    ),
+            )
             .into_any_element()
     }
 
@@ -632,7 +654,7 @@ pub fn title(page: SettingsPage) -> &'static str {
 
 type Choice = fn(&mut Settings) -> &mut bool;
 
-const NOTIFICATIONS: [(&str, &str, Choice); 3] = [
+const NOTIFICATIONS: [(&str, &str, Choice); 4] = [
     ("notify-needs-you", "A session needs you", |settings| {
         &mut settings.notify_needs_you
     }),
@@ -641,6 +663,9 @@ const NOTIFICATIONS: [(&str, &str, Choice); 3] = [
     }),
     ("notify-failed", "A session failed", |settings| {
         &mut settings.notify_failed
+    }),
+    ("notify-claude", "Claude sends one itself", |settings| {
+        &mut settings.notify_claude
     }),
 ];
 

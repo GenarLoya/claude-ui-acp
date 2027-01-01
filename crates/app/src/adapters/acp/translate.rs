@@ -23,6 +23,7 @@ use agent_client_protocol::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use domain::{
+    app_tool,
     chat::{
         CompactionStatus, Message, OutputUpdate, PermissionOption, PlanStatus, PlanStep,
         ToolContent, ToolKind, ToolStatus, ToolUpdate, TurnEnd, Update,
@@ -384,6 +385,11 @@ fn chunk_message(chunk: ContentChunk) -> Message {
 
 fn tool_update(update: ToolCallUpdate) -> ToolUpdate {
     let fields = update.fields;
+    // The adapter only gives the name of an app tool, not what it does.
+    let app_tool = claude_code(&update.meta, "toolName")
+        .zip(fields.raw_input.as_ref())
+        .and_then(|(tool, input)| app_tool::describe(tool, input));
+    let (app_title, app_kind) = app_tool.unzip();
     let (output, exit_code) = command_output(update.meta.as_ref());
     let input = |key: &str| {
         let input = fields.raw_input.as_ref()?;
@@ -405,8 +411,8 @@ fn tool_update(update: ToolCallUpdate) -> ToolUpdate {
         });
     ToolUpdate {
         id: update.tool_call_id.to_string(),
-        title: fields.title,
-        kind: fields.kind.map(|kind| match kind {
+        title: app_title.or(fields.title),
+        kind: app_kind.or(fields.kind.map(|kind| match kind {
             AcpToolKind::Read => ToolKind::Read,
             AcpToolKind::Edit => ToolKind::Edit,
             AcpToolKind::Delete => ToolKind::Delete,
@@ -416,7 +422,7 @@ fn tool_update(update: ToolCallUpdate) -> ToolUpdate {
             AcpToolKind::Think => ToolKind::Think,
             AcpToolKind::Fetch => ToolKind::Fetch,
             _ => ToolKind::Other,
-        }),
+        })),
         status: fields.status.map(|status| match status {
             ToolCallStatus::InProgress => ToolStatus::Running,
             ToolCallStatus::Completed => ToolStatus::Done,
@@ -971,6 +977,41 @@ mod tests {
         let lines: Vec<_> = (1..=12).map(|line| format!("line {line}")).collect();
         assert_eq!(long.1.text(), lines.join("\n"));
         assert_eq!(long.1.exit_code, Some(0));
+    }
+
+    #[test]
+    fn shows_what_the_calls_of_app_tools_do() {
+        let transcript = include_str!("../../../tests/fixtures/acp/app_tools.jsonl");
+        let (chat, _) = replay(transcript);
+        let calls: Vec<_> = (chat.entries().iter())
+            .filter_map(|entry| match entry {
+                Entry::Tool(tool) => Some((&*tool.title, tool.kind, tool.status)),
+                _ => None,
+            })
+            .filter(|(title, ..)| *title != "ToolSearch")
+            .collect();
+        let done = ToolStatus::Done;
+        assert_eq!(
+            calls[..3],
+            [
+                ("List terminals", ToolKind::Read, done),
+                ("Run in terminal: echo one", ToolKind::Execute, done),
+                ("List chats", ToolKind::Read, done),
+            ]
+        );
+
+        // The request alone says it too, as the card may not be complete.
+        let request = (transcript.lines())
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["message"].take())
+            .find(|message| message["method"] == "session/request_permission")
+            .unwrap();
+        let request = RequestPermissionRequest::deserialize(&request["params"]).unwrap();
+        let Update::PermissionRequested { tool, .. } = permission_request("p".into(), request)
+        else {
+            panic!("no request")
+        };
+        assert_eq!(tool.title.as_deref(), Some("Run in terminal: echo one"));
+        assert_eq!(tool.kind, Some(ToolKind::Execute));
     }
 
     #[test]

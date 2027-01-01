@@ -1,13 +1,14 @@
 # Acceptance
 
-Result of each spec scenario of the changes `bootstrap-claude-gui` and `extend-acp-client`.
+Result of each spec scenario of the changes `bootstrap-claude-gui`, `extend-acp-client` and
+`add-agent-app-tools`.
 
 Nothing has been checked on Windows yet, so every Windows result is pending:
 see https://github.com/GenLoya/claude-ui-acp/issues/1.
 The Linux column says how the scenario was checked there:
 
-- **real**: with real Claude Code turns, in an ignored test (in `ui/workspace/tests.rs`
-  or `tests/acp_adapter.rs`)
+- **real**: with real Claude Code turns, in an ignored test (in `ui/workspace/tests.rs`,
+  `ui/workspace/tests/agent_tools.rs` or `tests/acp_adapter.rs`)
 - **test**: by an automated test without Claude
 - **screen**: seen in the running app
 
@@ -26,6 +27,8 @@ The Linux column says how the scenario was checked there:
 | Change a setting | test | pending |  |
 | Open a file from the settings | test | pending |  |
 | Close a running chat tab | test | pending |  |
+| A terminal among the tabs | test | pending |  |
+| A board among the tabs | test, screen | pending | Reordering is tested with the other kinds of tabs. |
 | Restart restores layout | test, screen | pending | With file tabs. The active tab can be scrolled out of view when there are many. |
 | Missing file on restore | test | pending | Tested in `domain`. |
 
@@ -120,6 +123,8 @@ The Linux column says how the scenario was checked there:
 | Focused chat | test | pending |  |
 | Indicator cleared | test | pending |  |
 | Muted bot | test | pending | Tested with a muted project, which follows the same rule. |
+| Notifications from Claude off | test | pending | The test does not finish a turn while they are off. |
+| A terminal needs a password | test | pending | With a program that hides what is typed, as `sudo` does. |
 
 ## git-panel
 
@@ -152,6 +157,7 @@ The Linux column says how the scenario was checked there:
 |---|---|---|---|
 | Open a Rust file | screen | pending |  |
 | Unknown file type | test | pending |  |
+| Board file | test, screen | pending |  |
 | Binary or very large file | test | pending |  |
 | Save | test | pending |  |
 | Close with unsaved changes | test | pending |  |
@@ -188,3 +194,84 @@ The Linux column says how the scenario was checked there:
 | Working session | test | pending |  |
 | Adapter crash | real | pending |  |
 | The session is gone | test | pending |  |
+
+## agent-tools
+
+| Scenario | Linux | Windows | Notes |
+|---|---|---|---|
+| New chat | real | pending |  |
+| Resumed chat | test | pending | With a fake adapter. |
+| Adapter without support | test | pending |  |
+| Look without asking | test | pending | Which tools ask is tested in `domain`. Not seen with real Claude. |
+| Run in a chat that asks | real | pending |  |
+| Run in a chat that does not ask | pending | pending | To try by hand. |
+| Permission for a command | real, test | pending | With `echo`, not with `sudo`. |
+| Unknown terminal | test | pending |  |
+| Long wait | test | pending | The limit is tested in `domain`. |
+| User is typing | test | pending |  |
+| This file | test | pending | With a chat and a terminal as the active tab. |
+| Long task ends | test | pending | The test plays the click. The desktop's own notification was not seen. |
+| Muted project | test | pending |  |
+| Useful title | test | pending |  |
+| Off | test | pending |  |
+
+## agent-chats
+
+| Scenario | Linux | Windows | Notes |
+|---|---|---|---|
+| Same project | real | pending |  |
+| Another bot | test | pending |  |
+| Chat that cannot start | test | pending | With a login that is missing. |
+| Wait for the answer | test | pending |  |
+| Past chat | test | pending |  |
+| Idle chat | test | pending |  |
+| Working chat | test | pending |  |
+| Look at the chat | test | pending |  |
+| Stop | test | pending |  |
+| Chat that needs the user | test | pending | No tool answers for the user. |
+| Sixth chat | test | pending |  |
+
+## agent-terminals
+
+These tests run on Linux with a real Bash.
+
+| Scenario | Linux | Windows | Notes |
+|---|---|---|---|
+| Private terminal | test | pending |  |
+| Another project | test | pending |  |
+| Another chat's terminal | test | pending |  |
+| Share | test | pending | To try by hand too. |
+| Stop sharing | test | pending | To try by hand too. |
+| Take back a terminal of Claude | test | pending |  |
+| New terminal | real, test | pending |  |
+| Busy terminal | test | pending |  |
+| Folder outside the project | test | pending |  |
+| sudo | test | pending | With a program that hides what is typed, as `sudo` does. `sudo` itself is still to try by hand. |
+| Claude tries to type | test | pending |  |
+| Platform that cannot tell | pending | pending | Only for Windows. |
+| Follow a command | test | pending |  |
+| Confirm | test | pending |  |
+| Interrupt | test | pending |  |
+| Shared terminal | test | pending |  |
+
+## whiteboard
+
+| Scenario | Linux | Windows | Notes |
+|---|---|---|---|
+| Open from the tree | test, screen | pending |  |
+| New board | test | pending |  |
+| File that is not a board | test | pending |  |
+| Move a shape with an arrow | test | pending | In `board`. |
+| Shortcuts of the app | test | pending |  |
+| Close right after drawing | test | pending |  |
+| Changed on disk | test | pending |  |
+| Diagram of the architecture | real, test | pending |  |
+| User is drawing | test | pending |  |
+| One element is wrong | test | pending |  |
+| Mermaid that cannot be read | test | pending |  |
+| Board outside the project | test | pending |  |
+| Sketch of the user | test | pending | Claude gets the picture; no real Claude has built from one. |
+
+On 2026-12-31, a drawing made as Claude makes them (shapes with labels, joined arrows, a note
+and a Mermaid diagram) opened in excalidraw.com with no warning and looked as it does in the app.
+What the site kept of it, after moving it there, opened again in the app with all its 19 elements.

@@ -207,7 +207,7 @@ impl Workspace {
 
     /// Asks before unsaved files are lost, and then closes the window itself.
     pub(super) fn may_close_window(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let unsaved = self.unsaved_files(cx);
+        let unsaved = self.unsaved_files(cx) + self.unsaved_boards(cx);
         if unsaved == 0 {
             return true;
         }

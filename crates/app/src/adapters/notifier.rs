@@ -9,6 +9,8 @@ pub const APP_ID: &str = "io.github.genarloya.claude-ui";
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     Session(String),
+    /// By its id in this run of the app.
+    Terminal(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]

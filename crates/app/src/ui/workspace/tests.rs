@@ -29,6 +29,9 @@ use crate::{
     session::Phase,
 };
 
+mod agent_tools;
+mod boards;
+
 const WIDTH: f32 = 1400.;
 
 /// What the bars of icons leave to the panels.
@@ -2644,7 +2647,7 @@ fn opens_a_terminal_in_the_project_and_types_into_it(cx: &mut TestAppContext) {
         tab => panic!("{tab:?}"),
     };
     assert_eq!(folder, project);
-    let terminal = app.update(|this, _, _| this.terminals[&id].0.clone());
+    let terminal = app.update(|this, _, _| this.terminals[&id].view.clone());
     let screen = |app: &mut Fixture| terminal.read_with(app.cx, |terminal, _| terminal.screen());
 
     // Tab goes to the shell, which completes the command; the focus stays.
@@ -2656,7 +2659,7 @@ fn opens_a_terminal_in_the_project_and_types_into_it(cx: &mut TestAppContext) {
         screen(app).iter().any(|line| line == "hi")
     });
     let focused = app.update(|this, window, cx| {
-        let (terminal, _) = &this.terminals[&id];
+        let terminal = &this.terminals[&id].view;
         gpui::Focusable::focus_handle(terminal.read(cx), cx).is_focused(window)
     });
     assert!(focused);
@@ -2852,7 +2855,7 @@ fn a_folder_in_the_tree_opens_in_a_terminal(cx: &mut TestAppContext) {
         }
         tab => panic!("{tab:?}"),
     };
-    let terminal = app.update(|this, _, _| this.terminals[&id].0.clone());
+    let terminal = app.update(|this, _, _| this.terminals[&id].view.clone());
     let label = terminal.read_with(app.cx, |terminal, _| terminal.label());
     assert!(label.ends_with("src"), "{label}");
 }

@@ -51,6 +51,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match target {
+            Target::Terminal(id) => self.open_terminal_tab(id, window, cx),
             Target::Session(id) => {
                 if let Some(chat) = self.chat(&id) {
                     self.open_chat(chat.owner.clone(), id, window, cx);
@@ -60,7 +61,7 @@ impl Workspace {
     }
 
     /// Whether the user is looking at the chat `id`.
-    fn is_watched(&self, id: &str, window: &Window) -> bool {
+    pub(super) fn is_watched(&self, id: &str, window: &Window) -> bool {
         let active = matches!(
             self.active_tab(),
             Some(state::Tab::Chat { session_id, .. }) if session_id == id
@@ -100,7 +101,7 @@ impl Workspace {
         });
     }
 
-    fn is_muted(&self, owner: &Owner) -> bool {
+    pub(super) fn is_muted(&self, owner: &Owner) -> bool {
         match owner {
             Owner::Project(path) => self
                 .state

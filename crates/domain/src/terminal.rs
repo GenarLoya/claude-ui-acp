@@ -1,4 +1,59 @@
-//! The output of a command.
+//! The output of a command, and who can use a terminal.
+
+use crate::state::Space;
+
+/// What a terminal does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalState {
+    /// The shell waits for a command.
+    Idle,
+    Running,
+    /// Only the user can go on.
+    WaitingForPassword,
+    Ended,
+}
+
+impl TerminalState {
+    /// What Claude calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::WaitingForPassword => "waiting_for_password",
+            Self::Ended => "ended",
+        }
+    }
+}
+
+/// Which chats can use a terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Access {
+    /// The project or bot that it belongs to.
+    pub space: Space,
+    /// The chat whose Claude opened it.
+    pub opened_by: Option<String>,
+    /// The user shares it with the chats of its project or bot.
+    pub shared: bool,
+}
+
+impl Access {
+    pub fn is_open_to(&self, space: &Space, chat: &str) -> bool {
+        self.space == *space && (self.shared || self.opened_by.as_deref() == Some(chat))
+    }
+
+    /// Whether any chat can use it.
+    pub fn is_given(&self) -> bool {
+        self.shared || self.opened_by.is_some()
+    }
+
+    /// Shares it, or takes it back from every chat.
+    pub fn share(&mut self, shared: bool) {
+        self.shared = shared;
+        if !shared {
+            self.opened_by = None;
+        }
+    }
+}
 
 /// Older output beyond this is dropped.
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -90,6 +145,27 @@ mod tests {
             output.push(piece);
         }
         output.text
+    }
+
+    #[test]
+    fn a_terminal_is_open_to_its_chat_or_when_shared() {
+        let project = Space::Project("/p".into());
+        let mut own = Access {
+            space: project.clone(),
+            opened_by: Some("a".into()),
+            shared: false,
+        };
+        assert!(own.is_open_to(&project, "a") && !own.is_open_to(&project, "b"));
+        let others = [Space::Project("/q".into()), Space::Bot("a".into())];
+        for shared in [false, true] {
+            own.shared = shared;
+            assert!(others.iter().all(|space| !own.is_open_to(space, "a")));
+        }
+        assert!(own.is_open_to(&project, "b"), "shared");
+        own.share(false);
+        assert!(!own.is_open_to(&project, "a") && !own.is_given(), "taken");
+        own.share(true);
+        assert!(own.is_open_to(&project, "a"));
     }
 
     #[test]

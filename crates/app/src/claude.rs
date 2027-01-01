@@ -21,6 +21,8 @@ pub struct Launch {
     pub account: Option<PathBuf>,
     /// Other folders that the sessions reach besides the one they run in.
     pub folders: Vec<PathBuf>,
+    /// Whether Claude may use the app's own tools.
+    pub app_tools: bool,
 }
 
 /// The variable that points Claude Code at an account's configuration.
@@ -86,7 +88,16 @@ fn adapter_config(launch: &Launch) -> AcpAgentConfig {
 impl Claude for AcpClaude {
     fn open(&self, launch: &Launch, cwd: PathBuf, start: Start, cx: &mut App) -> Entity<Session> {
         let adapter = adapter_config(launch);
-        cx.new(|cx| Session::open(adapter, cwd, launch.folders.clone(), start, cx))
+        cx.new(|cx| {
+            Session::open(
+                adapter,
+                cwd,
+                launch.folders.clone(),
+                start,
+                launch.app_tools,
+                cx,
+            )
+        })
     }
 
     fn past_sessions(
@@ -99,9 +110,9 @@ impl Claude for AcpClaude {
 
     fn reconnect(&self, launch: &Launch, session: &Entity<Session>, start: Start, cx: &mut App) {
         let adapter = adapter_config(launch);
-        let folders = launch.folders.clone();
+        let (folders, app_tools) = (launch.folders.clone(), launch.app_tools);
         session.update(cx, |session, cx| {
-            session.reconnect(adapter, folders, start, cx)
+            session.reconnect(adapter, folders, start, app_tools, cx)
         });
     }
 
@@ -133,6 +144,7 @@ mod tests {
             adapter: Some("/opt/claude-agent-acp".into()),
             account: Some("/cfg/work".into()),
             folders: Vec::new(),
+            app_tools: true,
         };
         let config = adapter_config(&launch);
         assert_eq!(

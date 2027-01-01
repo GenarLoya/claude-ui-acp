@@ -7,6 +7,7 @@ use domain::{
     chat::SessionState,
     options::OptionKind,
     state::{self, Layout, LeftTab, Owner, Section},
+    terminal::Access,
 };
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity,
@@ -22,13 +23,18 @@ use gpui_component::{
     v_flex,
 };
 
-use super::{OpenChat, OpenFile, ToggleCommandPalette, Workspace, sidebar::state_icon};
+use super::{
+    OpenBoard, OpenChat, OpenFile, OpenTerminal, ToggleCommandPalette, Workspace,
+    sidebar::state_icon,
+};
 use crate::{
     adapters::acp::Start,
     session::{Phase, Session, SessionEvent},
     ui::{
+        board_tab::{self, BoardTab, BoardTabEvent, is_board},
         chat::{ChatEvent, ChatView},
         command_palette::{CommandPalette, CommandPaletteEvent},
+        dialogs::confirm,
         diff_tab::DiffTab,
         file_tab::{FileEvent, FileTab},
         quick_open::{QuickOpen, QuickOpenEvent},
@@ -99,6 +105,13 @@ impl Workspace {
         self.files.get(path).map(|file| file.view.clone())
     }
 
+    pub(super) fn active_board(&self) -> Option<Entity<BoardTab>> {
+        let Some(state::Tab::File { path, .. }) = self.active_tab() else {
+            return None;
+        };
+        self.boards.get(path).map(|board| board.view.clone())
+    }
+
     fn bot_owner(&self, owner: &Owner) -> Option<state::Bot> {
         match owner {
             Owner::Project(_) => None,
@@ -124,29 +137,33 @@ impl Workspace {
 
     /// Opens a new chat of a project or bot in a tab.
     pub fn new_chat(&mut self, owner: Owner, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(folder) = self.folder(&owner) else {
-            return;
-        };
+        match self.start_session(&owner, cx) {
+            Ok(session) => self.add_session(owner, session, window, cx),
+            Err(problem) => self.notice(problem, cx),
+        }
+    }
+
+    /// Starts a session of a project or bot, without a tab yet.
+    pub(super) fn start_session(
+        &mut self,
+        owner: &Owner,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<Session>, String> {
+        let folder = self.folder(owner).ok_or("It is no longer in the app")?;
         if !folder.is_dir() {
             self.check_folders();
-            return self.notice(
-                format!("The folder {} does not exist", folder.display()),
-                cx,
-            );
+            return Err(format!("The folder {} does not exist", folder.display()));
         }
-        let model = match &owner {
+        let model = match owner {
             Owner::Project(_) => None,
             Owner::Bot(id) => self.state.bot(id).and_then(|bot| bot.model.clone()),
         };
         let start = Start::New {
-            role: self.role(&owner),
+            role: self.role(owner),
             model,
         };
-        let session = self
-            .services
-            .claude
-            .open(&self.launch(&owner), folder, start, cx);
-        self.add_session(owner, session, window, cx);
+        let claude = self.services.claude.clone();
+        Ok(claude.open(&self.launch(owner), folder, start, cx))
     }
 
     /// Opens a shell in a tab, in the folder of the project or bot that the
@@ -170,14 +187,48 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tab = |id| state::Tab::Terminal {
+            folder: folder.clone(),
+            id,
+        };
+        let layout = &self.state.layout;
+        let bot = (layout.section == Section::Bots)
+            .then_some(layout.bot.as_ref())
+            .flatten();
+        let access = Access {
+            space: tab(0).space(bot),
+            opened_by: None,
+            shared: false,
+        };
+        let id = self.start_terminal(cwd, access, window, cx);
+        self.open_tab(tab(id), window, cx);
+    }
+
+    /// Starts a shell in `cwd`, without a tab yet. Returns its id.
+    pub(super) fn start_terminal(
+        &mut self,
+        cwd: &Path,
+        access: Access,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         self.terminals_started += 1;
         let id = self.terminals_started;
         let settings = &self.state.settings.terminal;
         let (shell, font_size) = (settings.shell.clone(), settings.font_size);
         let terminal = cx.new(|cx| TerminalTab::new(shell.as_deref(), cwd, font_size, cx));
-        let subscription = cx.subscribe(&terminal, |_, _, _, cx| cx.notify());
-        self.terminals.insert(id, (terminal, subscription));
-        self.open_tab(state::Tab::Terminal { folder, id }, window, cx);
+        let subscription = cx.subscribe_in(&terminal, window, move |this, _, _, window, cx| {
+            this.terminal_changed(id, window, cx);
+        });
+        self.terminals.insert(
+            id,
+            OpenTerminal {
+                view: terminal,
+                access,
+                _subscription: subscription,
+            },
+        );
+        id
     }
 
     /// Shows a new session in a tab.
@@ -188,17 +239,25 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tab = self.follow_new(owner, session, window, cx);
+        self.open_tab(tab, window, cx);
+    }
+
+    /// Keeps a new session, and returns the tab that shows it.
+    pub(super) fn follow_new(
+        &mut self,
+        owner: Owner,
+        session: Entity<Session>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> state::Tab {
         self.started += 1;
         let id = Layout::unstarted_id(self.started);
         self.follow(id.clone(), owner.clone(), session, window, cx);
-        self.open_tab(
-            state::Tab::Chat {
-                owner,
-                session_id: id,
-            },
-            window,
-            cx,
-        );
+        state::Tab::Chat {
+            owner,
+            session_id: id,
+        }
     }
 
     fn follow(
@@ -236,6 +295,7 @@ impl Workspace {
             view,
             unseen: Unseen::default(),
             forked: false,
+            opened_by_agent: false,
             account: launch.account,
             _subscriptions: subscriptions,
         });
@@ -259,6 +319,9 @@ impl Workspace {
                 if let Some(panels) = self.project_panels.get(folder) {
                     panels.git.update(cx, |git, cx| git.refresh_soon(cx));
                 }
+            }
+            SessionEvent::AppCall { id, call } => {
+                return self.app_call(session, id.clone(), call.clone(), window, cx);
             }
             SessionEvent::Usage(windows) => {
                 if let Some(chat) = self.chats.iter().find(|chat| chat.session == *session) {
@@ -469,24 +532,18 @@ impl Workspace {
                     self.resume(owner, session_id, window, cx);
                 }
             }
-            Some(state::Tab::File { path, .. }) if !self.files.contains_key(&path) => {
-                let auto_save = self.state.settings.auto_save;
-                let view = cx.new(|cx| FileTab::new(path.clone(), auto_save, window, cx));
-                let subscription =
-                    cx.subscribe_in(&view, window, |this, file, event, window, cx| {
-                        let is_active = this.active_file().as_ref() == Some(file);
-                        if matches!(event, FileEvent::Ready) && is_active {
-                            this.focus_active_tab(window, cx);
-                        }
-                        cx.notify();
-                    });
-                self.files.insert(
-                    path,
-                    OpenFile {
-                        view,
-                        _subscription: subscription,
-                    },
-                );
+            Some(state::Tab::File { path, .. })
+                if is_board(&path)
+                    && !self.files.contains_key(&path)
+                    && !self.boards.contains_key(&path) =>
+            {
+                let view = cx.new(|cx| BoardTab::new(path.clone(), false, cx));
+                self.add_board(path, view, window, cx);
+            }
+            Some(state::Tab::File { path, .. })
+                if !self.files.contains_key(&path) && !self.boards.contains_key(&path) =>
+            {
+                self.edit_file(path, window, cx);
             }
             Some(state::Tab::Diff {
                 project,
@@ -512,6 +569,89 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Opens the file in the text editor.
+    fn edit_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let auto_save = self.state.settings.auto_save;
+        let view = cx.new(|cx| FileTab::new(path.clone(), auto_save, window, cx));
+        let subscription = cx.subscribe_in(&view, window, |this, file, event, window, cx| {
+            let is_active = this.active_file().as_ref() == Some(file);
+            if matches!(event, FileEvent::Ready) && is_active {
+                this.focus_active_tab(window, cx);
+            }
+            cx.notify();
+        });
+        self.files.insert(
+            path,
+            OpenFile {
+                view,
+                _subscription: subscription,
+            },
+        );
+    }
+
+    pub(super) fn add_board(
+        &mut self,
+        path: PathBuf,
+        view: Entity<BoardTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let subscription = cx.subscribe_in(&view, window, |this, board, event, window, cx| {
+            match event {
+                BoardTabEvent::Ready if this.active_board().as_ref() == Some(board) => {
+                    this.focus_active_tab(window, cx);
+                }
+                BoardTabEvent::OpenAsText => {
+                    let path = board.read(cx).path().to_owned();
+                    this.boards.remove(&path);
+                    this.edit_file(path, window, cx);
+                }
+                BoardTabEvent::Ready | BoardTabEvent::SaveChanged => {}
+            }
+            cx.notify();
+        });
+        self.boards.insert(
+            path,
+            OpenBoard {
+                view,
+                _subscription: subscription,
+            },
+        );
+    }
+
+    /// Makes an empty board in the folder that shows, and opens it.
+    pub(super) fn new_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = self.active_folder().filter(|folder| folder.is_dir()) else {
+            return self.notice("Open a project or bot to make a board in its folder", cx);
+        };
+        let extension = board_tab::EXTENSION;
+        for number in 1.. {
+            let path = match number {
+                1 => folder.join(format!("board.{extension}")),
+                number => folder.join(format!("board-{number}.{extension}")),
+            };
+            // Only a name that is still free.
+            match std::fs::File::create_new(&path) {
+                Ok(_) => return self.open_file(folder, path, window, cx),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return self.notice(format!("Cannot make a board: {error}"), cx);
+                }
+            }
+        }
+    }
+
+    /// Saves every board, and counts those that could not be.
+    pub(super) fn unsaved_boards(&self, cx: &mut Context<Self>) -> usize {
+        let mut unsaved = 0;
+        for board in self.boards.values() {
+            if !board.view.update(cx, |board, cx| board.save(cx)) {
+                unsaved += 1;
+            }
+        }
+        unsaved
+    }
+
     fn drop_closed(&mut self, cx: &Context<Self>) {
         // A session that stops stays in the list.
         for session in self
@@ -524,10 +664,12 @@ impl Workspace {
         }
         // The other section keeps what its tabs show.
         let tabs: Vec<_> = self.state.layout.all_tabs().collect();
-        self.files.retain(|path, _| {
+        let is_open = |path: &PathBuf| {
             tabs.iter()
                 .any(|tab| matches!(tab, state::Tab::File { path: open, .. } if open == path))
-        });
+        };
+        self.files.retain(|path, _| is_open(path));
+        self.boards.retain(|path, _| is_open(path));
         self.diffs.retain(|(folder, path, staged), _| {
             tabs.iter().any(|tab| {
                 matches!(tab, state::Tab::Diff { project, repository, path: open, staged: of }
@@ -552,7 +694,13 @@ impl Workspace {
         });
     }
 
-    fn resume(&mut self, owner: Owner, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn resume(
+        &mut self,
+        owner: Owner,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(folder) = self.folder(&owner) else {
             return;
         };
@@ -578,14 +726,16 @@ impl Workspace {
                 .update(cx, |view, cx| view.focus_input(window, cx));
         }
         if let Some(state::Tab::Terminal { id, .. }) = self.active_tab()
-            && let Some((terminal, _)) = self.terminals.get(id)
+            && let Some(terminal) = self.terminals.get(id)
         {
-            let terminal = terminal.clone();
+            let terminal = terminal.view.clone();
             return terminal.update(cx, |terminal, cx| terminal.focus(window, cx));
         }
-        let focused = self
-            .active_file()
-            .is_some_and(|file| file.update(cx, |file, cx| file.focus(window, cx)));
+        let focused = match (self.active_file(), self.active_board()) {
+            (Some(file), _) => file.update(cx, |file, cx| file.focus(window, cx)),
+            (None, Some(board)) => board.update(cx, |board, cx| board.focus(window, cx)),
+            (None, None) => false,
+        };
         if !focused {
             window.focus(&self.focus, cx);
         }
@@ -601,6 +751,24 @@ impl Workspace {
         let Some(tab) = self.state.layout.tabs.get(index).cloned() else {
             return;
         };
+        if let state::Tab::File { path, .. } = &tab
+            && let Some(board) = self.boards.get(path).map(|board| board.view.clone())
+            && !board.update(cx, |board, cx| board.save(cx))
+        {
+            let title = format!("Close {} without saving?", file_name(path));
+            let description = "The board could not be saved, and its last changes will be lost.";
+            let this = cx.entity();
+            return confirm(
+                title,
+                description,
+                "Close",
+                window,
+                cx,
+                move |window, cx| {
+                    this.update(cx, |this, cx| this.close_tab(&tab, window, cx));
+                },
+            );
+        }
         let file = match &tab {
             state::Tab::File { path, .. } => self.files.get(path).map(|file| file.view.clone()),
             state::Tab::Chat { .. } | state::Tab::Diff { .. } | state::Tab::Terminal { .. } => None,
@@ -765,7 +933,7 @@ impl Workspace {
                 format!("{} ({kind})", file_name(path)).into()
             }
             state::Tab::Terminal { id, folder } => match self.terminals.get(id) {
-                Some((terminal, _)) => terminal.read(cx).label(),
+                Some(terminal) => terminal.view.read(cx).label(),
                 None => format!("Terminal · {}", file_name(folder)).into(),
             },
         }
@@ -796,14 +964,29 @@ impl Workspace {
                 Some((name, sign.into_any_element()))
             }
             state::Tab::File { path, .. } => {
-                let unsaved = self.files.get(path)?.view.read(cx).is_unsaved();
+                let unsaved = match (self.files.get(path), self.boards.get(path)) {
+                    (Some(file), _) => file.view.read(cx).is_unsaved(),
+                    (None, board) => board?.view.read(cx).is_unsaved(),
+                };
                 let dot = div().size_2().rounded_full().bg(cx.theme().foreground);
                 unsaved.then(|| ("unsaved", dot.into_any_element()))
             }
             state::Tab::Diff { .. } => None,
-            state::Tab::Terminal { .. } => {
+            state::Tab::Terminal { id, .. } => {
                 let icon = Icon::new(gpui_kit_assets::IconName::SquareTerminal).xsmall();
-                Some(("terminal", icon.into_any_element()))
+                // Colored while Claude can use it.
+                let given = (self.terminals.get(id)).filter(|it| it.access.is_given());
+                let (name, icon) = match given {
+                    None => ("terminal", icon),
+                    Some(terminal) if terminal.view.read(cx).asks_for_password() => (
+                        "terminal-password",
+                        Icon::new(gpui_kit_assets::IconName::KeyRound)
+                            .xsmall()
+                            .text_color(cx.theme().warning),
+                    ),
+                    Some(_) => ("terminal-shared", icon.text_color(cx.theme().primary)),
+                };
+                Some((name, icon.into_any_element()))
             }
         }
     }
@@ -819,7 +1002,12 @@ impl Workspace {
                         .child(icon),
                 )
             })
-            .label(label.clone())
+            .map(|it| match tab {
+                state::Tab::Terminal { id, .. } => it
+                    .aria_label(label.clone())
+                    .child(self.render_terminal_label(*id, label.clone(), cx)),
+                _ => it.label(label.clone()),
+            })
             .debug_selector(move || format!("tab-{index}"))
             .suffix(
                 div()
@@ -853,10 +1041,12 @@ impl Workspace {
             Some(state::Tab::Chat { session_id, .. }) => self
                 .chat(session_id)
                 .map(|chat| chat.view.clone().into_any_element()),
-            Some(state::Tab::File { path, .. }) => self
-                .files
-                .get(path)
-                .map(|file| file.view.clone().into_any_element()),
+            Some(state::Tab::File { path, .. }) => {
+                let file = self.files.get(path);
+                let board = self.boards.get(path);
+                file.map(|file| file.view.clone().into_any_element())
+                    .or_else(|| board.map(|board| board.view.clone().into_any_element()))
+            }
             Some(state::Tab::Diff {
                 project,
                 repository,
@@ -873,7 +1063,7 @@ impl Workspace {
             Some(state::Tab::Terminal { id, .. }) => self
                 .terminals
                 .get(id)
-                .map(|(terminal, _)| terminal.clone().into_any_element()),
+                .map(|terminal| terminal.view.clone().into_any_element()),
             None => None,
         };
         // The content of another tab fades and rises into place; tests measure
