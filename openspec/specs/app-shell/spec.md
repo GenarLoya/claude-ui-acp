@@ -85,7 +85,7 @@ The Appearance page of the settings SHALL let the user choose the mode (System, 
 - **THEN** code shows at that size at once
 
 ### Requirement: Center tabs
-The center area SHALL host tabs of three kinds, agent chats, files and terminals, which the user can activate, reorder and close.
+The center area SHALL host tabs of four kinds, agent chats, files, terminals and boards, which the user can activate, reorder and close.
 
 #### Scenario: Close a running chat tab
 - **WHEN** the user closes the tab of a chat whose session is still running
@@ -94,6 +94,10 @@ The center area SHALL host tabs of three kinds, agent chats, files and terminals
 #### Scenario: A terminal among the tabs
 - **WHEN** the user opens a terminal while a file tab is open
 - **THEN** the terminal shows as one more tab, which can be reordered and closed like the others
+
+#### Scenario: A board among the tabs
+- **WHEN** the user opens a board while a chat tab is open
+- **THEN** the board shows as one more tab, which can be reordered and closed like the others
 
 ### Requirement: Persisted app state
 The app SHALL save projects, bots, panel visibility, sections and sizes, and the open tabs of each section to a local state store, and SHALL restore them on the next launch.
