@@ -40,6 +40,16 @@ The switch for these tools is on the Claude Code page of the settings, and appli
 
 Each [release](https://github.com/GenarLoya/claude-ui-acp/releases) has the installers. The app also needs `git`, Node.js and Claude Code, as above.
 
+On Linux, this script downloads the newest release, checks it and installs it, without compiling:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/GenarLoya/claude-ui-acp/master/scripts/install.sh | sh
+```
+
+Arch, Debian and Ubuntu get a package of the system, which asks for your `sudo` password. Any other Linux gets the program in `~/.local`, without `sudo`. Run it again to update. For a given version, add it at the end: `| sh -s -- 0.0.3`.
+
+Or install it by hand:
+
 - **Arch Linux**: put `PKGBUILD` and the `.tar.gz` in one folder, and run `makepkg -si` there.
 - **Debian and Ubuntu**: `sudo apt install ./claude-ui_<version>_amd64.deb`
 - **Other Linux**: make the `.AppImage` executable and run it.
