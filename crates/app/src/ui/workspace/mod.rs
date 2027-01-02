@@ -47,6 +47,7 @@ use super::{
     quick_open::QuickOpen,
     settings_view::{SettingsChanged, SettingsView},
     terminal_tab::TerminalTab,
+    traffic_lights_width,
 };
 use crate::{
     adapters::{
@@ -509,9 +510,17 @@ impl Render for Workspace {
                 .overflow_hidden()
                 .w(px(width * left_open))
                 .opacity(left_open)
-                .child(div().h_full().w(px(width)).child(self.render_sidebar(cx)))
+                .child(
+                    div()
+                        .h_full()
+                        .w(px(width))
+                        .child(self.render_sidebar(window, cx)),
+                )
         });
         let layout = &self.state.layout;
+        // What the rail and the sidebar leave of the window buttons of macOS.
+        let lights =
+            traffic_lights_width(window) - px(rails::RAIL_WIDTH + layout.left_width * left_open);
         let panels = h_resizable("workspace-panels")
             .with_state(&self.panels)
             .child(
@@ -520,12 +529,12 @@ impl Render for Workspace {
                     .size(px(layout.left_width))
                     .size_range(px(200.)..px(600.))
                     .fixed()
-                    .child(self.render_sidebar(cx)),
+                    .child(self.render_sidebar(window, cx)),
             )
             .child(
                 resizable_panel()
                     .size_range(px(320.)..Pixels::MAX)
-                    .child(self.render_center(cx)),
+                    .child(self.render_center(lights, cx)),
             )
             .on_resize(
                 cx.listener(|this, _: &Entity<ResizableState>, _, cx| this.panels_resized(cx)),
@@ -575,7 +584,7 @@ impl Render for Workspace {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.render_left_rail(cx))
+                    .child(self.render_left_rail(window, cx))
                     .children(left_slot)
                     .child(div().flex_1().min_w_0().h_full().child(panels)),
             )

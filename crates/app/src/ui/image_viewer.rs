@@ -172,7 +172,7 @@ impl Render for ImageViewer {
                     .child(
                         h_flex()
                             .h(px(36.))
-                            .pl_4()
+                            .pl(px(16.).max(super::traffic_lights_width(window)))
                             .gap_2()
                             .text_sm()
                             .text_color(gpui::white())

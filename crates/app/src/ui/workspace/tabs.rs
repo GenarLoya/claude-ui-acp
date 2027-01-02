@@ -11,7 +11,7 @@ use domain::{
 };
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea, div, ease_out_quint,
     prelude::FluentBuilder as _, px,
 };
@@ -39,6 +39,7 @@ use crate::{
         file_tab::{FileEvent, FileTab},
         quick_open::{QuickOpen, QuickOpenEvent},
         terminal_tab::TerminalTab,
+        traffic_lights_width,
     },
 };
 
@@ -78,10 +79,45 @@ fn file_name(path: &Path) -> String {
 
 /// The color of the row of tabs: darker than the title bar, as many themes give
 /// `tab_bar` the body's color, which would hide the active tab's shape.
-fn tab_bar_color(cx: &App) -> gpui::Hsla {
+pub(super) fn tab_bar_color(cx: &App) -> gpui::Hsla {
     let mut color = cx.theme().title_bar;
     color.l = (color.l - 0.035).max(0.);
     color
+}
+
+/// Empty space of the title bar, which moves the window.
+fn drag_area(id: &'static str) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_1()
+        .h_full()
+        .window_control_area(WindowControlArea::Drag)
+        // macOS ignores the area, but a title bar moves the window itself.
+        .when(cfg!(target_os = "macos"), |area| {
+            area.child(
+                TitleBar::new()
+                    .pl_0()
+                    .bg(gpui::transparent_black())
+                    .border_0(),
+            )
+        })
+}
+
+/// The room above a panel at the left edge for the window buttons of macOS,
+/// which also moves the window. Nothing where they do not show.
+pub(super) fn title_strip(
+    id: &'static str,
+    color: gpui::Hsla,
+    window: &Window,
+) -> Option<impl IntoElement> {
+    (traffic_lights_width(window) > px(0.)).then(|| {
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .flex_none()
+            .w_full()
+            .child(TitleBar::new().pl_0().bg(color).border_0())
+    })
 }
 
 impl Workspace {
@@ -1101,7 +1137,9 @@ impl Workspace {
         })
     }
 
-    pub(super) fn render_center(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// `lights` is the width that the window buttons of macOS take from the
+    /// start of the tabs, if positive.
+    pub(super) fn render_center(&self, lights: Pixels, cx: &Context<Self>) -> impl IntoElement {
         let layout = &self.state.layout;
         let center = v_flex().debug_selector(|| "center".into()).size_full();
         // The window's buttons end the row of tabs, as the app draws its own
@@ -1115,12 +1153,7 @@ impl Workspace {
         };
         if layout.left_tab == LeftTab::Settings {
             let bar = h_flex()
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .window_control_area(WindowControlArea::Drag),
-                )
+                .child(drag_area("drag-settings"))
                 .child(window_buttons());
             return center.child(bar).child(self.settings.clone());
         }
@@ -1134,13 +1167,10 @@ impl Workspace {
                     .bg(tab_bar_color(cx))
                     .items_end()
                     .w_full()
-                    .last_empty_space(
-                        div()
-                            .id("drag-window")
-                            .flex_1()
-                            .h_full()
-                            .window_control_area(WindowControlArea::Drag),
-                    )
+                    .when(lights > px(0.), |bar| {
+                        bar.prefix(div().flex_none().h_full().w(lights))
+                    })
+                    .last_empty_space(drag_area("drag-window"))
                     .children(
                         layout
                             .tabs

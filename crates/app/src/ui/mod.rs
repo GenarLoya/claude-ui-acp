@@ -19,3 +19,15 @@ mod rename_form;
 mod settings_view;
 pub mod terminal_tab;
 pub mod workspace;
+
+use gpui::{Pixels, Window, px};
+
+/// The width that macOS draws its window buttons in, over the top left corner
+/// of the app. Zero in full screen, which hides them, and on other systems.
+fn traffic_lights_width(window: &Window) -> Pixels {
+    if cfg!(target_os = "macos") && !window.is_fullscreen() {
+        return px(80.);
+    }
+
+    return px(0.);
+}

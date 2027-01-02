@@ -15,7 +15,10 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use super::{Workspace, section};
+use super::{
+    Workspace, section,
+    tabs::{tab_bar_color, title_strip},
+};
 
 pub(super) const RAIL_WIDTH: f32 = 44.;
 
@@ -94,9 +97,9 @@ impl Workspace {
 
     fn rail(&self, cx: &Context<Self>) -> Div {
         v_flex()
-            .flex_none()
+            .flex_1()
+            .min_h_0()
             .w(px(RAIL_WIDTH))
-            .h_full()
             .items_center()
             .py_2()
             .gap_2()
@@ -104,7 +107,7 @@ impl Workspace {
             .bg(cx.theme().sidebar)
     }
 
-    pub(super) fn render_left_rail(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn render_left_rail(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let layout = &self.state.layout;
         let button = |id, icon, tooltip, tab: LeftTab, marked| {
             let selected = layout.left_visible && layout.left_tab == tab;
@@ -115,7 +118,8 @@ impl Workspace {
         };
         let bots = self.needs_you(|owner| matches!(owner, Owner::Bot(_)), cx);
         let projects = self.needs_you(|owner| matches!(owner, Owner::Project(_)), cx);
-        self.rail(cx)
+        let rail = self
+            .rail(cx)
             .debug_selector(|| "left-rail".into())
             .border_r_1()
             .child(button(
@@ -139,6 +143,17 @@ impl Workspace {
                 "Settings",
                 LeftTab::Settings,
                 false,
-            ))
+            ));
+        // With the sidebar hidden, the row of tabs goes on above the rail.
+        let color = if layout.left_visible {
+            cx.theme().sidebar
+        } else {
+            tab_bar_color(cx)
+        };
+        v_flex()
+            .flex_none()
+            .h_full()
+            .children(title_strip("rail-title", color, window))
+            .child(rail)
     }
 }
