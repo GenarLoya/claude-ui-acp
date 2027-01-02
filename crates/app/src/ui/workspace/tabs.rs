@@ -84,6 +84,24 @@ fn tab_bar_color(cx: &App) -> gpui::Hsla {
     color
 }
 
+/// Empty space of the title bar, which moves the window.
+fn drag_area(id: &'static str) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_1()
+        .h_full()
+        .window_control_area(WindowControlArea::Drag)
+        // macOS ignores the area, but a title bar moves the window itself.
+        .when(cfg!(target_os = "macos"), |area| {
+            area.child(
+                TitleBar::new()
+                    .pl_0()
+                    .bg(gpui::transparent_black())
+                    .border_0(),
+            )
+        })
+}
+
 impl Workspace {
     /// The tab that shows, so none while the settings are in its place.
     pub(super) fn active_tab(&self) -> Option<&state::Tab> {
@@ -1115,12 +1133,7 @@ impl Workspace {
         };
         if layout.left_tab == LeftTab::Settings {
             let bar = h_flex()
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .window_control_area(WindowControlArea::Drag),
-                )
+                .child(drag_area("drag-settings"))
                 .child(window_buttons());
             return center.child(bar).child(self.settings.clone());
         }
@@ -1134,13 +1147,7 @@ impl Workspace {
                     .bg(tab_bar_color(cx))
                     .items_end()
                     .w_full()
-                    .last_empty_space(
-                        div()
-                            .id("drag-window")
-                            .flex_1()
-                            .h_full()
-                            .window_control_area(WindowControlArea::Drag),
-                    )
+                    .last_empty_space(drag_area("drag-window"))
                     .children(
                         layout
                             .tabs
