@@ -11,7 +11,7 @@ use domain::{
 };
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea, div, ease_out_quint,
     prelude::FluentBuilder as _, px,
 };
@@ -1137,7 +1137,9 @@ impl Workspace {
         })
     }
 
-    pub(super) fn render_center(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// `lights` is the width that the window buttons of macOS take from the
+    /// start of the tabs, if positive.
+    pub(super) fn render_center(&self, lights: Pixels, cx: &Context<Self>) -> impl IntoElement {
         let layout = &self.state.layout;
         let center = v_flex().debug_selector(|| "center".into()).size_full();
         // The window's buttons end the row of tabs, as the app draws its own
@@ -1165,6 +1167,9 @@ impl Workspace {
                     .bg(tab_bar_color(cx))
                     .items_end()
                     .w_full()
+                    .when(lights > px(0.), |bar| {
+                        bar.prefix(div().flex_none().h_full().w(lights))
+                    })
                     .last_empty_space(drag_area("drag-window"))
                     .children(
                         layout

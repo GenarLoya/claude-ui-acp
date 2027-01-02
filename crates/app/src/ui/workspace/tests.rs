@@ -398,6 +398,39 @@ fn ask_permission() -> Update {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn nothing_shows_below_the_window_buttons_of_macos(cx: &mut TestAppContext) {
+    let root = folder();
+    let path = root.path().join("a.txt");
+    fs::write(&path, "a").unwrap();
+    let open_file = |state: &mut AppState, root: &Path| {
+        state.layout.open_tab(Tab::File {
+            project: root.into(),
+            path,
+        });
+    };
+    let mut app = Fixture::with(root, FakeClaude::default(), open_file, cx);
+    let bounds = |app: &mut Fixture, id: &str| app.cx.debug_bounds(leak(id)).unwrap();
+    let strip = bounds(&mut app, "rail-title").bottom();
+    assert!(strip >= px(30.));
+    assert!(bounds(&mut app, "left-rail").top() >= strip);
+    assert!(bounds(&mut app, "sidebar").top() >= strip);
+
+    // Without the sidebar, the tabs start after them.
+    app.keys(secondary!("b"));
+    assert!(bounds(&mut app, "tab-0").left() >= px(80.));
+
+    // Full screen hides them, so their room goes too.
+    app.cx.update(|window, _| {
+        window.toggle_fullscreen();
+        window.refresh();
+    });
+    app.settle();
+    assert_eq!(bounds(&mut app, "left-rail").top(), px(0.));
+    assert!(bounds(&mut app, "tab-0").left() < px(80.));
+}
+
 #[gpui::test]
 fn toggling_a_panel_gives_its_space_to_the_center(cx: &mut TestAppContext) {
     let mut app = Fixture::new(cx);

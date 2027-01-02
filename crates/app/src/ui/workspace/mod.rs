@@ -47,6 +47,7 @@ use super::{
     quick_open::QuickOpen,
     settings_view::{SettingsChanged, SettingsView},
     terminal_tab::TerminalTab,
+    traffic_lights_width,
 };
 use crate::{
     adapters::{
@@ -517,6 +518,9 @@ impl Render for Workspace {
                 )
         });
         let layout = &self.state.layout;
+        // What the rail and the sidebar leave of the window buttons of macOS.
+        let lights =
+            traffic_lights_width(window) - px(rails::RAIL_WIDTH + layout.left_width * left_open);
         let panels = h_resizable("workspace-panels")
             .with_state(&self.panels)
             .child(
@@ -530,7 +534,7 @@ impl Render for Workspace {
             .child(
                 resizable_panel()
                     .size_range(px(320.)..Pixels::MAX)
-                    .child(self.render_center(cx)),
+                    .child(self.render_center(lights, cx)),
             )
             .on_resize(
                 cx.listener(|this, _: &Entity<ResizableState>, _, cx| this.panels_resized(cx)),
