@@ -13,7 +13,7 @@ use domain::{
 };
 use gpui::{
     AnyElement, App, Context, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, div,
+    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
@@ -25,7 +25,7 @@ use gpui_component::{
     v_flex,
 };
 
-use super::Workspace;
+use super::{Workspace, tabs::title_strip};
 use crate::ui::settings_view::title;
 use crate::{claude::Launch, ui::avatar::bot_avatar};
 
@@ -790,7 +790,7 @@ impl Workspace {
             }))
     }
 
-    pub(super) fn render_sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn render_sidebar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let add = |id: &'static str, tooltip: &'static str| {
             Button::new(id)
                 .ghost()
@@ -871,13 +871,20 @@ impl Workspace {
                 }),
         };
         v_flex()
-            .id("sidebar")
-            .debug_selector(|| "sidebar".into())
             .size_full()
-            .overflow_y_scroll()
-            .p_3()
-            .bg(cx.theme().sidebar)
-            .child(section)
+            .children(title_strip("sidebar-title", cx.theme().sidebar, window))
+            .child(
+                v_flex()
+                    .id("sidebar")
+                    .debug_selector(|| "sidebar".into())
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .bg(cx.theme().sidebar)
+                    .child(section),
+            )
     }
 }
 

@@ -509,7 +509,12 @@ impl Render for Workspace {
                 .overflow_hidden()
                 .w(px(width * left_open))
                 .opacity(left_open)
-                .child(div().h_full().w(px(width)).child(self.render_sidebar(cx)))
+                .child(
+                    div()
+                        .h_full()
+                        .w(px(width))
+                        .child(self.render_sidebar(window, cx)),
+                )
         });
         let layout = &self.state.layout;
         let panels = h_resizable("workspace-panels")
@@ -520,7 +525,7 @@ impl Render for Workspace {
                     .size(px(layout.left_width))
                     .size_range(px(200.)..px(600.))
                     .fixed()
-                    .child(self.render_sidebar(cx)),
+                    .child(self.render_sidebar(window, cx)),
             )
             .child(
                 resizable_panel()
@@ -575,7 +580,7 @@ impl Render for Workspace {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.render_left_rail(cx))
+                    .child(self.render_left_rail(window, cx))
                     .children(left_slot)
                     .child(div().flex_1().min_w_0().h_full().child(panels)),
             )

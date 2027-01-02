@@ -39,6 +39,7 @@ use crate::{
         file_tab::{FileEvent, FileTab},
         quick_open::{QuickOpen, QuickOpenEvent},
         terminal_tab::TerminalTab,
+        traffic_lights_width,
     },
 };
 
@@ -78,7 +79,7 @@ fn file_name(path: &Path) -> String {
 
 /// The color of the row of tabs: darker than the title bar, as many themes give
 /// `tab_bar` the body's color, which would hide the active tab's shape.
-fn tab_bar_color(cx: &App) -> gpui::Hsla {
+pub(super) fn tab_bar_color(cx: &App) -> gpui::Hsla {
     let mut color = cx.theme().title_bar;
     color.l = (color.l - 0.035).max(0.);
     color
@@ -100,6 +101,23 @@ fn drag_area(id: &'static str) -> impl IntoElement {
                     .border_0(),
             )
         })
+}
+
+/// The room above a panel at the left edge for the window buttons of macOS,
+/// which also moves the window. Nothing where they do not show.
+pub(super) fn title_strip(
+    id: &'static str,
+    color: gpui::Hsla,
+    window: &Window,
+) -> Option<impl IntoElement> {
+    (traffic_lights_width(window) > px(0.)).then(|| {
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .flex_none()
+            .w_full()
+            .child(TitleBar::new().pl_0().bg(color).border_0())
+    })
 }
 
 impl Workspace {
